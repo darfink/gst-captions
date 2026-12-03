@@ -13,6 +13,8 @@ pub mod flvmux;
 mod logging;
 #[cfg(feature = "rollup")]
 pub mod rollup;
+#[cfg(any(feature = "rollup", feature = "transcribe"))]
+pub mod text;
 #[cfg(feature = "transcribe")]
 pub mod transcriber;
 

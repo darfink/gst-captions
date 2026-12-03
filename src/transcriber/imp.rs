@@ -60,6 +60,7 @@ use transcribe_cpp::{
 use super::vad;
 use super::worker::{self, Cmd, Ev, ModelInfo};
 use super::{Backend, CommitPolicy, Itn, KvType, Mode, Overrun, Pnc, Task, Timestamps};
+use crate::text::ends_sentence;
 
 static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
   gst::DebugCategory::new(
@@ -1436,19 +1437,6 @@ fn plan_gap_after_finalize(
   }
 }
 
-/// Whether this word closes a sentence.
-///
-/// Trailing quotes and brackets are skipped so `he said "no."` still counts.
-/// The model's own punctuation is the only signal available — an abbreviation
-/// is indistinguishable from a sentence end, which is why this only marks a
-/// boundary rather than deciding anything.
-fn ends_sentence(text: &str) -> bool {
-  text
-    .trim_end()
-    .trim_end_matches(['"', '\'', ')', ']', '}', '”', '’', '»'])
-    .ends_with(['.', '!', '?', '…'])
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PlannedOutput {
   Gap {
@@ -2147,6 +2135,10 @@ mod tests {
     // An abbreviation is indistinguishable from a sentence end here; the
     // model's punctuation is all we have to go on.
     assert!(ends_sentence("Dr."));
+    // Chinese and Japanese close sentences with full-width punctuation.
+    assert!(ends_sentence("です。"));
+    assert!(ends_sentence("ですか？"));
+    assert!(!ends_sentence("今日は、"));
   }
 
   #[test]

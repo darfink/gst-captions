@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Pure roll-up window: completed lines freeze; only the bottom line grows.
+//!
+//! Words are joined with a space, except next to Chinese or Japanese text,
+//! which is written without spaces (see [`crate::text`]). Those scripts can
+//! also be broken between any two characters, so a long run of them wraps by
+//! display width rather than overflowing onto a line of its own.
 
 use std::collections::VecDeque;
 
 use unicode_width::UnicodeWidthStr;
+
+pub use crate::text::ends_sentence;
+use crate::text::{has_spaceless, is_line_start_prohibited, is_spaceless, needs_space};
 
 /// A window of lines. Completed lines are immutable; only `current` grows.
 #[derive(Debug, Clone)]
@@ -13,7 +21,7 @@ pub struct Window {
   lines: usize,
   break_on_sentence: bool,
   done: VecDeque<String>,
-  current: Vec<String>,
+  current: String,
 }
 
 /// Result of pushing a word into the window.
@@ -32,7 +40,7 @@ impl Window {
       lines: lines.max(1),
       break_on_sentence,
       done: VecDeque::new(),
-      current: Vec::new(),
+      current: String::new(),
     }
   }
 
@@ -57,11 +65,11 @@ impl Window {
     self.current.clear();
   }
 
-  /// Last `lines` entries of `done ++ [current]`, joined by `\\n`.
+  /// Last `lines` entries of `done ++ [current]`, joined by `\n`.
   pub fn render(&self) -> String {
-    let mut entries: Vec<String> = self.done.iter().cloned().collect();
+    let mut entries: Vec<&str> = self.done.iter().map(String::as_str).collect();
     if !self.current.is_empty() {
-      entries.push(self.current.join(" "));
+      entries.push(&self.current);
     }
     let start = entries.len().saturating_sub(self.lines);
     entries[start..].join("\n")
@@ -73,14 +81,27 @@ impl Window {
       return Push::Unchanged;
     }
 
-    if !self.current.is_empty() {
-      let candidate = format!("{} {}", self.current.join(" "), word);
-      if display_width(&candidate) > self.columns {
-        self.freeze_current();
+    if has_spaceless(word) {
+      let mut pieces = breakable_pieces(word).peekable();
+      while let Some(piece) = pieces.next() {
+        self.append(piece);
+        // A sentence can end inside a run of spaceless text ("です。次"), not
+        // only at the end of a word. Closing punctuation after the sentence
+        // end ("。」") stays on the line it closes.
+        let next_closes = pieces
+          .peek()
+          .is_some_and(|next| next.starts_with(is_line_start_prohibited));
+        if self.break_on_sentence
+          && pieces.peek().is_some()
+          && !next_closes
+          && ends_sentence(&self.current)
+        {
+          self.freeze_current();
+        }
       }
+    } else {
+      self.append(word);
     }
-
-    self.current.push(word.to_string());
 
     if self.break_on_sentence && ends_sentence(word) {
       self.freeze_current();
@@ -94,12 +115,39 @@ impl Window {
     }
   }
 
+  /// Append one unbreakable piece, starting a new line first if it does not
+  /// fit on the current one.
+  ///
+  /// Punctuation that may not start a line (a closing bracket, `。`) is
+  /// allowed to hang past the edge instead of being wrapped on its own. The
+  /// alternative, pulling the previous character down with it, would rewrite
+  /// a bottom line the viewer has already read.
+  fn append(&mut self, piece: &str) {
+    let separator = if needs_space(&self.current, piece) {
+      " "
+    } else {
+      ""
+    };
+
+    if !self.current.is_empty() {
+      let width = display_width(&self.current) + separator.len() + display_width(piece);
+      let hangs = piece.chars().all(is_line_start_prohibited);
+      if width > self.columns && !hangs {
+        self.freeze_current();
+        self.current.push_str(piece);
+        return;
+      }
+    }
+
+    self.current.push_str(separator);
+    self.current.push_str(piece);
+  }
+
   fn freeze_current(&mut self) {
     if self.current.is_empty() {
       return;
     }
-    self.done.push_back(self.current.join(" "));
-    self.current.clear();
+    self.done.push_back(std::mem::take(&mut self.current));
     while self.done.len() > self.lines {
       self.done.pop_front();
     }
@@ -110,12 +158,22 @@ fn display_width(s: &str) -> usize {
   UnicodeWidthStr::width(s)
 }
 
-/// Trailing quotes and brackets are skipped so `he said "no."` still counts.
-pub fn ends_sentence(text: &str) -> bool {
-  text
-    .trim_end()
-    .trim_end_matches(['"', '\'', ')', ']', '}', '\u{201d}', '\u{2019}', '\u{00bb}'])
-    .ends_with(['.', '!', '?', '\u{2026}'])
+/// Split a word at every point where a line may break inside it: around each
+/// spaceless character. Other text in between (a Latin word inside Japanese)
+/// stays whole.
+fn breakable_pieces(word: &str) -> impl Iterator<Item = &str> {
+  let mut rest = word;
+  std::iter::from_fn(move || {
+    let first = rest.chars().next()?;
+    let end = if is_spaceless(first) {
+      first.len_utf8()
+    } else {
+      rest.find(is_spaceless).unwrap_or(rest.len())
+    };
+    let (piece, tail) = rest.split_at(end);
+    rest = tail;
+    Some(piece)
+  })
 }
 
 #[cfg(test)]
@@ -255,5 +313,131 @@ mod tests {
     assert!(ends_sentence("trailing. "));
     assert!(!ends_sentence("poets,"));
     assert!(!ends_sentence("mid"));
+  }
+
+  #[test]
+  fn spaced_text_wraps_exactly_as_before() {
+    // Only CJK punctuation hangs; a lone Latin mark still wraps like any word.
+    let mut w = Window::new(10, 2, false);
+    w.push_word("abcdefghij");
+    assert_eq!(w.push_word("."), Push::Redraw("abcdefghij\n.".into()));
+
+    // Accented Latin text is spaced and measured as before.
+    let mut w = Window::new(12, 2, false);
+    w.push_word("Grüße");
+    w.push_word("aus");
+    assert_eq!(
+      w.push_word("España"),
+      Push::Redraw("Grüße aus\nEspaña".into())
+    );
+  }
+
+  #[test]
+  fn spaceless_words_join_without_spaces() {
+    let mut w = Window::new(40, 2, false);
+    for word in ["今", "日", "は"] {
+      w.push_word(word);
+    }
+    assert_eq!(w.render(), "今日は");
+    // A Latin word inside Japanese is not spaced either.
+    w.push_word("AI");
+    w.push_word("の");
+    assert_eq!(w.render(), "今日はAIの");
+    // But two Latin words still are.
+    w.push_word("Open");
+    w.push_word("source");
+    assert_eq!(w.render(), "今日はAIのOpen source");
+  }
+
+  #[test]
+  fn spaceless_sentence_end_finishes_the_line() {
+    let mut w = Window::new(40, 2, true);
+    w.push_word("です");
+    assert_eq!(w.push_word("。"), Push::Redraw("です。".into()));
+    assert_eq!(w.push_word("次"), Push::Redraw("です。\n次".into()));
+
+    let mut w = Window::new(40, 2, true);
+    assert_eq!(w.push_word("本当？"), Push::Redraw("本当？".into()));
+    assert_eq!(w.push_word("はい"), Push::Redraw("本当？\nはい".into()));
+  }
+
+  #[test]
+  fn a_sentence_ending_inside_a_spaceless_word_finishes_the_line() {
+    let mut w = Window::new(40, 3, true);
+    assert_eq!(
+      w.push_word("会話です。次は「はい。」と"),
+      Push::Redraw("会話です。\n次は「はい。」\nと".into())
+    );
+  }
+
+  #[test]
+  fn a_long_spaceless_word_wraps_by_display_width() {
+    // Five full-width characters per line.
+    let mut w = Window::new(10, 3, false);
+    assert_eq!(
+      w.push_word("今日は一時間の会話です"),
+      Push::Redraw("今日は一時\n間の会話で\nす".into())
+    );
+    for line in w.render().lines() {
+      assert!(display_width(line) <= 10, "{line:?} overflows");
+    }
+
+    // A Latin run inside the string is not broken.
+    let mut w = Window::new(10, 3, false);
+    assert_eq!(
+      w.push_word("今日はOpenAIの話"),
+      Push::Redraw("今日は\nOpenAIの話".into())
+    );
+  }
+
+  #[test]
+  fn a_spaceless_word_continues_the_current_line() {
+    let mut w = Window::new(10, 2, false);
+    w.push_word("今日");
+    assert_eq!(
+      w.push_word("は一時間の"),
+      Push::Redraw("今日は一時\n間の".into())
+    );
+  }
+
+  #[test]
+  fn closing_punctuation_hangs_instead_of_starting_a_line() {
+    let mut w = Window::new(4, 2, false);
+    w.push_word("今日");
+    assert_eq!(w.push_word("。"), Push::Redraw("今日。".into()));
+    assert_eq!(w.push_word("次"), Push::Redraw("今日。\n次".into()));
+
+    let mut w = Window::new(6, 2, false);
+    assert_eq!(
+      w.push_word("会話です。"),
+      Push::Redraw("会話で\nす。".into())
+    );
+  }
+
+  #[test]
+  fn spaceless_lines_are_never_rewritten() {
+    // The fixation property, for text pushed one character at a time.
+    let text = "今日は一時間の会話ですトピックが十個あります最初のトピックは子供の時の話";
+    let mut w = Window::new(12, 2, false);
+    let mut frozen: Vec<String> = Vec::new();
+    let mut previous_bottom = String::new();
+    for character in text.chars() {
+      let Push::Redraw(rendered) = w.push_word(&character.to_string()) else {
+        panic!("no redraw for {character:?}");
+      };
+      let lines: Vec<&str> = rendered.lines().collect();
+      let bottom = *lines.last().unwrap();
+      let grew = bottom == format!("{previous_bottom}{character}");
+      let restarted = bottom == character.to_string();
+      assert!(grew || restarted, "{previous_bottom:?} became {bottom:?}");
+      if restarted && !previous_bottom.is_empty() {
+        frozen.push(previous_bottom.clone());
+        assert_eq!(lines[lines.len() - 2], previous_bottom);
+      }
+      assert!(display_width(bottom) <= 12);
+      previous_bottom = bottom.to_string();
+    }
+    frozen.push(previous_bottom);
+    assert_eq!(frozen.concat(), text);
   }
 }

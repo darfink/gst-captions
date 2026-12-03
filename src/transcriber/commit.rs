@@ -36,6 +36,8 @@ use std::ops::Range;
 
 use transcribe_cpp::{TimestampKind, Token, Transcript};
 
+use crate::text::{has_spaceless, is_spaceless};
+
 /// One timed unit ready to be pushed, in stream-relative milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimedWord {
@@ -63,8 +65,15 @@ pub struct Unit<'a> {
 /// - **segments**, what whisper reports;
 /// - **tokens**, joined back into words — what the streaming families report.
 ///
+/// Rows of spaceless text (Chinese, Japanese) are then broken into one row per
+/// character; see [`split_spaceless`].
+///
 /// An empty result means the transcript carries no alignment at all.
 pub fn units(transcript: &Transcript) -> Vec<Unit<'_>> {
+  split_spaceless(aligned_rows(transcript))
+}
+
+fn aligned_rows(transcript: &Transcript) -> Vec<Unit<'_>> {
   // Take the family at its word about whether it aligns anything. Rows being
   // *present* is not the same as their timestamps being real:
   // moonshine-streaming reports `None` yet still fills in a segment and
@@ -107,6 +116,10 @@ pub fn units(transcript: &Transcript) -> Vec<Unit<'_>> {
 /// — and one buffer per piece would be useless downstream. Tokens carry a
 /// `word_index`, so prefer that; fall back to the leading-space convention when
 /// the family leaves it unset.
+///
+/// Neither signal exists in spaceless scripts: Japanese arrives with no spaces
+/// and, depending on the family, one `word_index` for a whole utterance. So a
+/// token next to a spaceless character always starts a row of its own.
 fn units_from_tokens(tokens: &[Token]) -> Vec<Unit<'_>> {
   let mut out: Vec<Unit<'_>> = Vec::new();
   let mut word_index = i32::MIN;
@@ -119,7 +132,12 @@ fn units_from_tokens(tokens: &[Token]) -> Vec<Unit<'_>> {
       continue;
     }
 
+    let spaceless_boundary = token.text.trim_start().starts_with(is_spaceless)
+      || out
+        .last()
+        .is_some_and(|last| last.text.ends_with(is_spaceless));
     let starts_word = start_next
+      || spaceless_boundary
       || if token.word_index >= 0 {
         token.word_index != word_index
       } else {
@@ -143,6 +161,104 @@ fn units_from_tokens(tokens: &[Token]) -> Vec<Unit<'_>> {
   }
 
   out
+}
+
+/// Break rows of spaceless text into one row per character.
+///
+/// Word boundaries come from whitespace, and Chinese and Japanese have none.
+/// A continuous Japanese utterance therefore arrives as one row that keeps
+/// growing for as long as the speaker talks. [`CommitTracker`] holds back the
+/// trailing row until it stops growing, so such a row publishes nothing and
+/// pins [`CommitTracker::frontier`] at its start - for the whole utterance.
+///
+/// These scripts can be broken between any two characters, so give each
+/// spaceless character its own row. Runs of other text (a Latin word inside
+/// Japanese) stay whole, and whitespace belongs to the row after it, as it
+/// does for tokens. The split is prefix-stable: a row that grows only appends
+/// rows, so a row index already emitted keeps meaning the same text.
+///
+/// Where a row spans several characters, its time is shared out in proportion
+/// to the characters each piece holds. This is an interpolation, but the
+/// pieces exactly tile the original span, so nothing downstream sees time move
+/// backwards.
+fn split_spaceless(units: Vec<Unit<'_>>) -> Vec<Unit<'_>> {
+  if !units.iter().any(|unit| has_spaceless(&unit.text)) {
+    return units;
+  }
+
+  let mut out = Vec::with_capacity(units.len());
+  for unit in units {
+    if !has_spaceless(&unit.text) {
+      out.push(unit);
+      continue;
+    }
+    let pieces = spaceless_pieces(&unit.text);
+    if pieces.len() <= 1 {
+      out.push(unit);
+      continue;
+    }
+
+    let total: i64 = pieces.iter().map(|(_, weight)| *weight).sum::<i64>().max(1);
+    let span = (unit.t1_ms - unit.t0_ms).max(0);
+    let at = |weight: i64| unit.t0_ms + span * weight / total;
+    let mut before = 0;
+    for (range, weight) in pieces {
+      let text = match &unit.text {
+        Cow::Borrowed(text) => Cow::Borrowed(&text[range]),
+        Cow::Owned(text) => Cow::Owned(text[range].to_owned()),
+      };
+      out.push(Unit {
+        text,
+        t0_ms: at(before),
+        t1_ms: at(before + weight),
+      });
+      before += weight;
+    }
+  }
+  out
+}
+
+/// Byte ranges of `text` split before every spaceless character and before
+/// the text that follows one, each with its count of visible characters.
+///
+/// The ranges cover `text` completely; whitespace joins the piece after it,
+/// and trailing whitespace joins the last piece.
+fn spaceless_pieces(text: &str) -> Vec<(Range<usize>, i64)> {
+  let mut starts: Vec<(usize, i64)> = Vec::new();
+  let mut whitespace_from: Option<usize> = None;
+  let mut previous_spaceless = false;
+
+  for (index, character) in text.char_indices() {
+    if character.is_whitespace() {
+      whitespace_from.get_or_insert(index);
+      continue;
+    }
+    let spaceless = is_spaceless(character);
+    let from = whitespace_from.take();
+    match starts.last_mut() {
+      Some((_, weight)) if !spaceless && !previous_spaceless && from.is_none() => *weight += 1,
+      _ => starts.push((
+        if starts.is_empty() {
+          0
+        } else {
+          from.unwrap_or(index)
+        },
+        1,
+      )),
+    }
+    previous_spaceless = spaceless;
+  }
+
+  let ends = starts
+    .iter()
+    .skip(1)
+    .map(|(start, _)| *start)
+    .chain(std::iter::once(text.len()));
+  starts
+    .iter()
+    .zip(ends)
+    .map(|((start, weight), end)| (*start..end, *weight))
+    .collect()
 }
 
 /// Whether a family commits every token the moment it emits it.
@@ -217,6 +333,25 @@ pub struct CommitTracker {
 /// because trailing punctuation arrives as its own late token, strips the
 /// sentence-final period along with it.
 const HOLDBACK_SETTLE_MS: i64 = 500;
+
+/// How long one waiting row may span before it stops holding the frontier
+/// back at its start.
+///
+/// The frontier normally stops at the start of the first row not yet emitted,
+/// so that row is not dragged forward when it does go out. But a row only goes
+/// out once it stops growing, and nothing bounds how long that takes: a script
+/// the tracker cannot split (see [`split_spaceless`]) can grow one row for a
+/// whole utterance. Downstream, a frontier that stops moving is a timeline
+/// that stops moving, and a strict consumer such as `captionsflvmux` stops the
+/// broadcast with it.
+///
+/// No real word spans this long, so for ordinary speech in any language this
+/// never applies. A row that does - one unit growing for seconds without a
+/// boundary - no longer pins the frontier: it may trail the committed audio
+/// edge by at most this much, and the row, when it finally goes out, starts at
+/// the frontier instead of at its own start. Losing that much timing accuracy
+/// beats freezing the stream.
+pub const MAX_PENDING_SPAN_MS: i64 = 3_000;
 
 impl CommitTracker {
   /// Words newly covered by `committed` that have not been emitted yet.
@@ -351,13 +486,18 @@ impl CommitTracker {
   /// Closing past a pending row's start would force that row forward when it
   /// finally goes out, since output timestamps only move forward. So the
   /// frontier stops there, and reaches the family's committed edge only when
-  /// nothing is waiting.
+  /// nothing is waiting - unless the waiting row has grown past
+  /// [`MAX_PENDING_SPAN_MS`], when the frontier trails that edge by at most
+  /// that much.
   ///
   /// A family with no alignment is excluded by the caller: its spans are
   /// synthesized from this same watermark and already tile the timeline, so
   /// there is nothing to fill.
   pub fn frontier(&self, audio_committed_ms: i64) -> i64 {
     match self.pending {
+      Some((t0_ms, t1_ms)) if t1_ms - t0_ms > MAX_PENDING_SPAN_MS => {
+        audio_committed_ms.min(t0_ms.max(audio_committed_ms - MAX_PENDING_SPAN_MS))
+      }
       Some((t0_ms, _)) => audio_committed_ms.min(t0_ms),
       None => audio_committed_ms,
     }
@@ -907,5 +1047,326 @@ mod tests {
 
     let emitted = tracker.take_new("hello there", &words, 800);
     assert_eq!(texts(&emitted), ["hello"]);
+  }
+
+  fn joined(units: &[Unit]) -> String {
+    units.iter().map(|unit| unit.text.as_ref()).collect()
+  }
+
+  /// The utterance that took a broadcast down: continuous Japanese, no
+  /// spaces anywhere.
+  const UTTERANCE: &str =
+    "今日は一時間の会話ですトピックが十個あります最初のトピックは子供の時の話";
+
+  #[test]
+  fn a_long_spaceless_word_row_is_split_per_character() {
+    let transcript = Transcript {
+      timestamp_kind: TimestampKind::Word,
+      words: vec![transcribe_cpp::Word {
+        text: "今日は会話".into(),
+        t0_ms: 1_000,
+        t1_ms: 2_000,
+        ..Default::default()
+      }],
+      ..Default::default()
+    };
+
+    let units = units(&transcript);
+    assert_eq!(
+      units.iter().map(|u| u.text.as_ref()).collect::<Vec<_>>(),
+      ["今", "日", "は", "会", "話"]
+    );
+    // The row's span is shared out evenly and tiled exactly.
+    let spans: Vec<_> = units.iter().map(|u| (u.t0_ms, u.t1_ms)).collect();
+    assert_eq!(
+      spans,
+      [
+        (1_000, 1_200),
+        (1_200, 1_400),
+        (1_400, 1_600),
+        (1_600, 1_800),
+        (1_800, 2_000)
+      ]
+    );
+  }
+
+  #[test]
+  fn spaced_rows_are_left_alone() {
+    // Whisper segments are whole sentences; only spaceless text is split.
+    let rows = vec![Segment {
+      text: " Hello there, world.".into(),
+      t0_ms: 0,
+      t1_ms: 900,
+      ..Default::default()
+    }];
+    let transcript = transcript_with(TimestampKind::Segment, rows);
+    let units = units(&transcript);
+    assert_eq!(units.len(), 1);
+    assert!(matches!(units[0].text, Cow::Borrowed(_)));
+  }
+
+  #[test]
+  fn latin_runs_inside_spaceless_text_stay_whole() {
+    let units = split_spaceless(vec![word(" 今日はAIの OpenAI話", 0, 1_000)]);
+    assert_eq!(
+      units.iter().map(|u| u.text.as_ref()).collect::<Vec<_>>(),
+      [" 今", "日", "は", "AI", "の", " OpenAI", "話"]
+    );
+    // Weighted by visible characters: 1+1+1+2+1+6+1 = 13.
+    assert_eq!((units[3].t0_ms, units[3].t1_ms), (230, 384));
+    assert_eq!(units.last().unwrap().t1_ms, 1_000);
+    assert_eq!(units[0].t0_ms, 0);
+    assert!(units.windows(2).all(|pair| pair[0].t1_ms == pair[1].t0_ms));
+  }
+
+  #[test]
+  fn the_split_is_prefix_stable_as_a_row_grows() {
+    // A growing row must only ever append pieces, or an index the tracker
+    // already emitted would come to mean different text.
+    let mut previous: Vec<String> = Vec::new();
+    for end in UTTERANCE.char_indices().map(|(i, c)| i + c.len_utf8()) {
+      let units = split_spaceless(vec![word(&UTTERANCE[..end], 0, end as i64)]);
+      let texts: Vec<String> = units.iter().map(|u| u.text.to_string()).collect();
+      assert!(
+        texts.starts_with(&previous),
+        "{texts:?} rewrote {previous:?}"
+      );
+      assert_eq!(texts.concat(), &UTTERANCE[..end]);
+      previous = texts;
+    }
+  }
+
+  #[test]
+  fn spaceless_tokens_start_their_own_rows() {
+    // How a streaming family hands over Japanese: no spaces, and a single
+    // word index for the whole utterance. Joined by index this is one row.
+    let tokens = [
+      token("今日", 0, 0, 300),
+      token("は", 0, 300, 450),
+      token("会", 0, 450, 600),
+      token("話", 0, 600, 750),
+      token("です", 0, 750, 1_000),
+    ];
+    let units = units_from_tokens(&tokens);
+    assert_eq!(
+      units.iter().map(|u| u.text.as_ref()).collect::<Vec<_>>(),
+      ["今日", "は", "会", "話", "です"]
+    );
+    assert_eq!((units[1].t0_ms, units[1].t1_ms), (300, 450));
+
+    // Without a word index the leading-space rule applies, with the same
+    // result.
+    let tokens = [token("今日", -1, 0, 300), token("は", -1, 300, 450)];
+    assert_eq!(units_from_tokens(&tokens).len(), 2);
+
+    // And multi-character tokens are split too, once they reach `units`.
+    let transcript = Transcript {
+      timestamp_kind: TimestampKind::Token,
+      tokens: vec![token("今日", 0, 0, 300), token("は", 0, 300, 450)],
+      ..Default::default()
+    };
+    assert_eq!(
+      super::units(&transcript)
+        .iter()
+        .map(|u| (u.text.as_ref(), u.t0_ms, u.t1_ms))
+        .collect::<Vec<_>>(),
+      [("今", 0, 150), ("日", 150, 300), ("は", 300, 450)]
+    );
+  }
+
+  #[test]
+  fn a_latin_word_next_to_spaceless_tokens_keeps_its_sub_word_pieces() {
+    let tokens = [
+      token("今日", 0, 0, 300),
+      token("Open", 0, 300, 450),
+      token("AI", 0, 450, 600),
+      token("の", 0, 600, 700),
+    ];
+    let units = units_from_tokens(&tokens);
+    assert_eq!(
+      units.iter().map(|u| u.text.as_ref()).collect::<Vec<_>>(),
+      ["今日", "OpenAI", "の"]
+    );
+  }
+
+  /// Simulate a streaming family committing continuous Japanese one token
+  /// at a time, and check captions keep flowing and the frontier keeps up.
+  #[test]
+  fn continuous_spaceless_speech_streams_and_the_frontier_advances() {
+    let characters: Vec<char> = UTTERANCE.chars().collect();
+    let tokens: Vec<Token> = characters
+      .iter()
+      .enumerate()
+      .map(|(index, character)| {
+        let t0_ms = index as i64 * 150;
+        // One word index for the whole utterance, as the family reports it.
+        token(&character.to_string(), 0, t0_ms, t0_ms + 150)
+      })
+      .collect();
+
+    let mut tracker = CommitTracker::default();
+    let mut emitted = Vec::new();
+    for count in 1..=tokens.len() {
+      let committed: String = characters[..count].iter().collect();
+      // The family has drained exactly as far as the last committed token.
+      let audio_committed_ms = count as i64 * 150;
+      let transcript = Transcript {
+        timestamp_kind: TimestampKind::Token,
+        tokens: tokens[..count].to_vec(),
+        ..Default::default()
+      };
+      let words = tracker.take_new(&committed, &units(&transcript), audio_committed_ms);
+      emitted.extend(words);
+
+      // One row of holdback: every character but the newest is already out,
+      // and the timeline is closed up to the start of the one waiting.
+      assert_eq!(emitted.len(), count - 1, "stalled after {count} tokens");
+      assert_eq!(
+        tracker.frontier(audio_committed_ms),
+        audio_committed_ms - 150,
+        "frontier froze after {count} tokens"
+      );
+    }
+
+    // Silence settles the last character out without a successor.
+    let committed: String = characters.iter().collect();
+    let transcript = Transcript {
+      timestamp_kind: TimestampKind::Token,
+      tokens: tokens.clone(),
+      ..Default::default()
+    };
+    let end_ms = tokens.len() as i64 * 150;
+    emitted.extend(tracker.take_new(&committed, &units(&transcript), end_ms + HOLDBACK_SETTLE_MS));
+    assert_eq!(texts(&emitted).concat(), UTTERANCE);
+    assert_eq!(
+      tracker.frontier(end_ms + HOLDBACK_SETTLE_MS),
+      end_ms + HOLDBACK_SETTLE_MS
+    );
+    // Timing comes from the tokens, in order.
+    assert!(
+      emitted
+        .windows(2)
+        .all(|pair| pair[0].t1_ms <= pair[1].t0_ms)
+    );
+  }
+
+  /// Same utterance, but from a family that aligns words: it reports one
+  /// spaceless "word" that grows with every snapshot.
+  #[test]
+  fn a_growing_spaceless_word_row_streams_too() {
+    let characters: Vec<char> = UTTERANCE.chars().collect();
+    let mut tracker = CommitTracker::default();
+    let mut emitted = Vec::new();
+    for count in 1..=characters.len() {
+      let committed: String = characters[..count].iter().collect();
+      let audio_committed_ms = count as i64 * 150;
+      let transcript = Transcript {
+        timestamp_kind: TimestampKind::Word,
+        words: vec![transcribe_cpp::Word {
+          text: committed.clone(),
+          t0_ms: 0,
+          t1_ms: audio_committed_ms,
+          ..Default::default()
+        }],
+        ..Default::default()
+      };
+      emitted.extend(tracker.take_new(&committed, &units(&transcript), audio_committed_ms));
+      assert_eq!(emitted.len(), count - 1);
+      assert!(tracker.frontier(audio_committed_ms) >= audio_committed_ms - 150);
+    }
+    assert_eq!(
+      texts(&emitted).concat(),
+      characters[..characters.len() - 1]
+        .iter()
+        .collect::<String>()
+    );
+  }
+
+  #[test]
+  fn spaceless_rows_pick_up_punctuation_only_the_transcript_carries() {
+    let mut tracker = CommitTracker::default();
+    let rows = [word("です", 0, 400), word("次", 400, 600)];
+    let transcript_rows = split_spaceless(rows.to_vec());
+    let emitted = tracker.take_final("です。次、", &transcript_rows, 600);
+    assert_eq!(texts(&emitted), ["で", "す。", "次、"]);
+    assert_eq!(texts(&emitted).concat(), "です。次、");
+  }
+
+  #[test]
+  fn a_row_that_never_settles_cannot_pin_the_frontier() {
+    // A spaced-script word that keeps growing for far longer than any word
+    // should, e.g. an unsplittable script spoken without pause.
+    let mut tracker = CommitTracker::default();
+    let mut text = String::from("a ");
+    for step in 1..=40i64 {
+      text.push('b');
+      let audio_committed_ms = step * 250;
+      let units = [word("a", 0, 100), word(&text[2..], 100, audio_committed_ms)];
+      tracker.take_new(&text, &units, audio_committed_ms);
+      assert_eq!(tracker.pending().map(|(t0, _)| t0), Some(100));
+      let frontier = tracker.frontier(audio_committed_ms);
+      if audio_committed_ms - 100 <= MAX_PENDING_SPAN_MS {
+        // Still a plausible word: it holds the frontier exactly.
+        assert_eq!(frontier, 100);
+      } else {
+        assert!(frontier <= audio_committed_ms);
+        assert!(
+          frontier >= audio_committed_ms - MAX_PENDING_SPAN_MS,
+          "frontier {frontier} trails {audio_committed_ms} by more than the bound"
+        );
+      }
+    }
+    // Close to the row, the row still holds the frontier exactly.
+    assert_eq!(tracker.frontier(1_000), 100);
+  }
+
+  #[test]
+  fn an_ordinary_pending_word_holds_the_frontier_however_far_audio_runs() {
+    // The cap is for runaway rows only. A normal word waiting behind a
+    // committed prefix that lags the audio keeps the frontier at its start,
+    // exactly as before.
+    let mut tracker = CommitTracker::default();
+    let units = [word("the", 0, 200), word("Urdu", 200, 500)];
+    tracker.take_new("the Urdu", &units, 500);
+    assert_eq!(tracker.frontier(500), 200);
+    assert_eq!(tracker.frontier(10_000), 200);
+  }
+
+  #[test]
+  fn spaced_tokens_are_joined_exactly_as_before() {
+    // German and Spanish sub-word pieces, with accents and punctuation:
+    // nothing here is spaceless, so nothing is split.
+    let tokens = [
+      token(" Grü", 0, 0, 100),
+      token("ße", 0, 100, 200),
+      token(" aus", 1, 200, 300),
+      token(" Espa", 2, 300, 400),
+      token("ña,", 2, 400, 500),
+    ];
+    let transcript = Transcript {
+      timestamp_kind: TimestampKind::Token,
+      tokens: tokens.to_vec(),
+      ..Default::default()
+    };
+    let units = units(&transcript);
+    assert_eq!(
+      units
+        .iter()
+        .map(|u| (u.text.as_ref(), u.t0_ms, u.t1_ms))
+        .collect::<Vec<_>>(),
+      [
+        (" Grüße", 0, 200),
+        (" aus", 200, 300),
+        (" España,", 300, 500)
+      ]
+    );
+    assert_eq!(units, units_from_tokens(&tokens));
+  }
+
+  #[test]
+  fn joins_reconstruct_the_committed_text() {
+    let units = split_spaceless(vec![word(UTTERANCE, 0, 6_000)]);
+    assert_eq!(joined(&units), UTTERANCE);
+    assert_eq!(units.len(), UTTERANCE.chars().count());
   }
 }

@@ -211,7 +211,7 @@ Recognized `family-options` structure names are `whisper`, `parakeet-stream`, `p
 
 - **Modes:** `mode=stream` uses the model's native streaming API (latency equals the family's commit lag); `mode=chunked` runs sliding-window inference over any model family, starting each window exactly where the last committed text ended and withholding trailing words past `live-edge-offset` until the next pass.
 - **Output guarantees:** Every pushed buffer is valid UTF-8 with PTS and non-zero duration, strictly monotonic and non-overlapping. Volatile text never reaches the pad—only committed text is pushed, so subtitle muxers stay append-only. Timeline holes become downstream `GAP` events, and new segments, discontinuities, flushes, or EOS finalize the stream cleanly.
-- **Granularity:** `timestamps` is a request, not a guarantee (check `model-info`'s `max-timestamp-kind`). In practice, Whisper produces sentence segments, Nemotron emits one buffer per word, and Moonshine emits one span per commit. When burning word-level captions directly into video without `captionsrollup`, add `textaccumulate extend-duration=true` so cues do not strobe between words.
+- **Granularity:** `timestamps` is a request, not a guarantee (check `model-info`'s `max-timestamp-kind`). In practice, Whisper produces sentence segments, Nemotron emits one buffer per word, and Moonshine emits one span per commit. Chinese and Japanese have no spaces to find words by, so their text is emitted one character per buffer (Latin words inside stay whole), timed from the model's tokens or shared out evenly across a longer row. When burning word-level captions directly into video without `captionsrollup`, add `textaccumulate extend-duration=true` so cues do not strobe between words.
 - **Partials:** Volatile hypotheses are emitted on the `partial-transcript` GObject signal (only for families with a volatile suffix; callbacks run on the streaming thread and must not block). To watch commits and live partials from the terminal, run the bundled example:
 
   ```sh
@@ -241,6 +241,7 @@ Properties can be changed while playing and take effect on future lines without 
 - Input buffers must have a PTS and non-zero duration; an empty UTF-8 buffer explicitly clears the window at its PTS.
 - Clearing is driven by media-time `GAP` events (not a wall clock): when a `GAP` crosses `last_input_end + clear-after`, the element emits a zero-duration empty buffer at that exact timestamp. (If upstream omits `GAP` events, the clear fires when the next word arrives.)
 - A single word wider than `columns` occupies its own line rather than splitting mid-word.
+- Chinese and Japanese text is joined without spaces (also next to a Latin word inside it) and wraps by display width between any two characters. Closing punctuation such as `。` or `」` hangs at the end of a line instead of starting the next one, and `。`, `！`, and `？` end sentences for `break-on-sentence`.
 - New segments reset the window so captions never leak across timelines. Upstream latency is forwarded unchanged.
 
 ---
