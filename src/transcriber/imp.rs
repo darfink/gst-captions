@@ -6,7 +6,7 @@
  * Speech-to-text element using [transcribe.cpp], supporting every model family
  * that library ships with.
  *
- * The element runs in one of two modes, selected by the mode property:
+ * The mode property selects how the element transcribes audio:
  *
  * - `stream` uses the native streaming API. Every incoming buffer is fed to the
  *   model and the family's stable-prefix implementation decides when a piece of
@@ -14,8 +14,9 @@
  *   output is append-only; the volatile hypothesis is available through the
  *   `partial-transcript` signal for UI use.
  * - `chunked` runs offline inference over a sliding window, for families that
- *   have no streaming path (whisper, canary, ...). It is the higher-latency
- *   mode and needs `chunk-duration` / `live-edge-offset` tuning.
+ *   have no streaming path (whisper, canary, ...).
+ * - `chunked-live` runs offline inference on overlapping audio once per pass.
+ *   It publishes words once two passes agree on their text and timing.
  *
  * `auto` (the default) picks `stream` when the loaded model advertises
  * streaming support and `chunked` otherwise.
@@ -60,7 +61,7 @@ use transcribe_cpp::{
 use super::vad;
 use super::worker::{self, Cmd, Ev, ModelInfo};
 use super::{Backend, CommitPolicy, Itn, KvType, Mode, Overrun, Pnc, Task, Timestamps};
-use crate::text::ends_sentence;
+use crate::text::sentence_terminator;
 
 static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
   gst::DebugCategory::new(
@@ -72,6 +73,7 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
 
 const DEFAULT_LATENCY_MS: u32 = 1_000;
 const DEFAULT_CHUNK_DURATION_MS: u32 = 4_000;
+const DEFAULT_LIVE_CHUNK_MS: u32 = 1_000;
 const DEFAULT_LIVE_EDGE_OFFSET_MS: u32 = 1_000;
 const DEFAULT_QUEUE_SIZE: u32 = 32;
 const DEFAULT_DISCONT_THRESHOLD_MS: u32 = 500;
@@ -95,7 +97,7 @@ struct Settings {
   model_path: Option<String>,
   mode: Mode,
   latency_ms: u32,
-  chunk_duration_ms: u32,
+  chunk_duration_ms: Option<u32>,
   live_edge_offset_ms: u32,
   queue_size: u32,
   overrun: Overrun,
@@ -138,7 +140,7 @@ impl Default for Settings {
       model_path: None,
       mode: Mode::default(),
       latency_ms: DEFAULT_LATENCY_MS,
-      chunk_duration_ms: DEFAULT_CHUNK_DURATION_MS,
+      chunk_duration_ms: None,
       live_edge_offset_ms: DEFAULT_LIVE_EDGE_OFFSET_MS,
       queue_size: DEFAULT_QUEUE_SIZE,
       overrun: Overrun::default(),
@@ -168,6 +170,15 @@ impl Default for Settings {
 }
 
 impl Settings {
+  // Resolve the default after parsing all properties so the order of mode
+  // and chunk-duration in a pipeline description does not matter.
+  fn chunk_duration_ms(&self) -> u32 {
+    self.chunk_duration_ms.unwrap_or(match self.mode {
+      Mode::ChunkedLive => DEFAULT_LIVE_CHUNK_MS,
+      _ => DEFAULT_CHUNK_DURATION_MS,
+    })
+  }
+
   fn model_options(&self) -> Result<ModelOptions, String> {
     // 0 selects the backend's automatic policy, which prefers discrete GPUs.
     // Anything else is a registry index into the enumerated devices.
@@ -206,7 +217,13 @@ impl Settings {
   fn run_options(&self) -> Result<RunOptions, String> {
     Ok(RunOptions {
       task: self.task.into(),
-      timestamps: self.timestamps.into(),
+      timestamps: match (self.mode, self.timestamps) {
+        (Mode::ChunkedLive, Timestamps::Auto) => transcribe_cpp::TimestampKind::Word,
+        (Mode::ChunkedLive, Timestamps::None | Timestamps::Segment) => {
+          return Err("mode=chunked-live requires timestamps=auto, word or token".into());
+        }
+        _ => self.timestamps.into(),
+      },
       pnc: self.pnc.into(),
       itn: self.itn.into(),
       diarize: Diarize::Default,
@@ -428,15 +445,19 @@ impl CaptionsTranscriber {
             info.backend,
             info.native_sample_rate,
             info.max_timestamp_kind,
-            if info.streaming { "stream" } else { "chunked" },
+            if info.streaming {
+              "stream"
+            } else if self.settings.lock().unwrap().mode == Mode::ChunkedLive {
+              "chunked-live"
+            } else {
+              "chunked"
+            },
           );
           let was_streaming = {
             let mut state = self.state.lock().unwrap();
             let was = state.info.as_ref().map(|info| info.streaming);
-            // The gate needs the native rate, which only the
-            // loaded model can supply. Chunked inference re-reads
-            // its whole window every run and does not carry the
-            // cold-start damage, so it is left ungated.
+            // The input gate primes streaming models. The worker applies
+            // offline Silero segmentation to each chunked inference window.
             let (vad, threshold, warmup_pad_ms) = {
               let settings = self.settings.lock().unwrap();
               (settings.vad, settings.vad_threshold, settings.warmup_pad_ms)
@@ -463,8 +484,7 @@ impl CaptionsTranscriber {
 
           // Until the model was loaded `our_latency` had to guess how
           // `auto` would resolve, and it guesses streaming. A chunked
-          // model turns 1s into `latency + chunk-duration +
-          // live-edge-offset`, and nothing re-queries a latency that
+          // model adds chunking delay, and nothing re-queries a latency that
           // changed on its own - so say so.
           if was_streaming != Some(info.streaming) && !info.streaming {
             self.post_latency_changed();
@@ -570,6 +590,7 @@ impl CaptionsTranscriber {
           pts,
           duration,
           text,
+          separator,
           ends_utterance,
         } => {
           gst::log!(CAT, imp = self, "pushing {text:?} at {pts} ({duration})");
@@ -578,6 +599,11 @@ impl CaptionsTranscriber {
             let buffer = buffer.get_mut().unwrap();
             buffer.set_pts(pts);
             buffer.set_duration(duration);
+            if let Some(separator) = separator {
+              let mut meta = gst::meta::CustomMeta::add(buffer, super::WORD_BOUNDARY_META)
+                .expect("word boundary meta registered by the transcriber");
+              meta.mut_structure().set("separator", separator);
+            }
           }
 
           let end = pts + duration;
@@ -1251,31 +1277,33 @@ impl CaptionsTranscriber {
 
   /// The latency this element adds.
   ///
-  /// In chunked mode the window itself dominates. In streaming mode the
-  /// commit lag is data-dependent — the family decides when a prefix is
-  /// stable — so the latency property is the user's declared budget and the
-  /// element warns when reality exceeds it.
+  /// Native streaming reports the configured processing budget. Chunked mode
+  /// adds the delay for a window or an estimate for two agreeing passes.
   fn our_latency(&self) -> gst::ClockTime {
-    let resolved_mode = self
-      .state
-      .lock()
-      .unwrap()
-      .info
-      .as_ref()
-      .map(|info| info.streaming);
-
+    let resolved = self.state.lock().unwrap().info.as_ref().map(|info| {
+      (
+        info.streaming,
+        info.chunked_vad.then(|| info.window_limit_ms() as u64),
+      )
+    });
     let settings = self.settings.lock().unwrap();
-    // Before the model is loaded we do not know what auto will resolve to;
-    // assume streaming, and re-report latency once we do know.
-    let streaming = resolved_mode.unwrap_or(settings.mode != Mode::Chunked);
-
-    let ms = if streaming {
-      settings.latency_ms
-    } else {
-      settings.latency_ms + settings.chunk_duration_ms + settings.live_edge_offset_ms
-    };
-
-    gst::ClockTime::from_mseconds(ms as u64)
+    let (streaming, speech_window) =
+      resolved.unwrap_or((matches!(settings.mode, Mode::Auto | Mode::Stream), None));
+    let chunk = u64::from(settings.chunk_duration_ms());
+    let ms = u64::from(settings.latency_ms)
+      + match settings.mode {
+        // Two passes can confirm a prefix. Revisions can delay it further.
+        Mode::ChunkedLive => 2 * chunk,
+        _ if streaming => 0,
+        // Silero can hold an unfinished utterance until the window limit.
+        _ => {
+          chunk
+            + speech_window
+              .unwrap_or_default()
+              .max(u64::from(settings.live_edge_offset_ms))
+        }
+      };
+    gst::ClockTime::from_mseconds(ms)
   }
 
   fn prepare(&self) -> Result<(), gst::ErrorMessage> {
@@ -1288,7 +1316,15 @@ impl CaptionsTranscriber {
       ));
     };
 
-    if settings.live_edge_offset_ms >= settings.chunk_duration_ms {
+    if settings.mode == Mode::ChunkedLive && settings.chunk_duration_ms() == 0 {
+      return Err(gst::error_msg!(
+        gst::CoreError::Failed,
+        ["chunk-duration must be positive"]
+      ));
+    }
+    if settings.mode != Mode::ChunkedLive
+      && settings.live_edge_offset_ms >= settings.chunk_duration_ms()
+    {
       return Err(gst::error_msg!(
         gst::CoreError::Failed,
         ["chunk-duration must be greater than live-edge-offset"]
@@ -1312,8 +1348,9 @@ impl CaptionsTranscriber {
       run_options,
       stream_options,
       mode: settings.mode,
-      chunk_ms: settings.chunk_duration_ms as i64,
+      chunk_ms: i64::from(settings.chunk_duration_ms()),
       live_edge_offset_ms: settings.live_edge_offset_ms as i64,
+      vad_threshold: settings.vad_threshold,
       vad_model_path: settings
         .vad
         .then(|| settings.vad_model_path.clone())
@@ -1447,6 +1484,7 @@ enum PlannedOutput {
     pts: gst::ClockTime,
     duration: gst::ClockTime,
     text: String,
+    separator: Option<String>,
     ends_utterance: bool,
   },
 }
@@ -1484,8 +1522,15 @@ fn plan_timed_text(
     output.push(PlannedOutput::Word {
       pts,
       duration: end - pts,
-      ends_utterance: ends_sentence(&word.text),
+      // A period inside a canonical row can belong to a decimal or an
+      // abbreviation. Unambiguous CJK stops still close the sentence.
+      ends_utterance: match sentence_terminator(&word.text) {
+        Some('.' | '．') => word.separator.is_none() || word.ends_span,
+        Some(_) => true,
+        None => false,
+      },
       text: word.text,
+      separator: word.separator,
     });
     out_pts = end;
   }
@@ -1588,8 +1633,8 @@ impl ObjectImpl for CaptionsTranscriber {
         glib::ParamSpecEnum::builder_with_default("mode", Mode::default())
           .nick("Mode")
           .blurb(
-            "Whether to use the native streaming API or sliding-window \
-                         offline inference",
+            "Auto selects native streaming or chunked inference. For live captions \
+             with an offline model, select chunked-live",
           )
           .build(),
         glib::ParamSpecUInt::builder("latency")
@@ -1604,8 +1649,8 @@ impl ObjectImpl for CaptionsTranscriber {
         glib::ParamSpecUInt::builder("chunk-duration")
           .nick("Chunk Duration")
           .blurb(
-            "mode=chunked: new audio accumulated before each inference run, \
-                         in milliseconds. Counts towards the reported latency",
+            "New audio per inference pass in milliseconds. Defaults to 4000 in \
+             chunked mode and 1000 in chunked-live mode",
           )
           .default_value(DEFAULT_CHUNK_DURATION_MS)
           .build(),
@@ -1639,7 +1684,8 @@ impl ObjectImpl for CaptionsTranscriber {
           .nick("VAD")
           .blurb(
             "mode=stream: discard audio until speech is detected, so the \
-                         model never opens its stream on silence",
+                         model never opens its stream on silence. In chunked mode, transcribe \
+                         speech regions when vad-model-path is set",
           )
           .default_value(DEFAULT_VAD)
           .build(),
@@ -1656,9 +1702,8 @@ impl ObjectImpl for CaptionsTranscriber {
         glib::ParamSpecString::builder("vad-model-path")
           .nick("VAD Model Path")
           .blurb(
-            "Silero VAD GGUF for the gate (transcribe.cpp's silero-vad-v6.2). \
-                         Unset uses the built-in earshot detector. Silero does not \
-                         mistake intro music for speech",
+            "Silero GGUF for native streaming or explicit chunked and chunked-live modes. \
+             Auto uses Silero only for native streaming",
           )
           .build(),
         glib::ParamSpecUInt::builder("warmup-pad")
@@ -1804,13 +1849,24 @@ impl ObjectImpl for CaptionsTranscriber {
   }
 
   fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+    if matches!(pspec.name(), "mode" | "chunk-duration" | "live-edge-offset")
+      && self.worker.lock().unwrap().is_some()
+    {
+      gst::warning!(
+        CAT,
+        imp = self,
+        "Set {} before the element leaves NULL",
+        pspec.name()
+      );
+      return;
+    }
     let mut settings = self.settings.lock().unwrap();
 
     match pspec.name() {
       "model-path" => settings.model_path = value.get().unwrap(),
       "mode" => settings.mode = value.get().unwrap(),
       "latency" => settings.latency_ms = value.get().unwrap(),
-      "chunk-duration" => settings.chunk_duration_ms = value.get().unwrap(),
+      "chunk-duration" => settings.chunk_duration_ms = Some(value.get().unwrap()),
       "live-edge-offset" => settings.live_edge_offset_ms = value.get().unwrap(),
       "queue-size" => settings.queue_size = value.get().unwrap(),
       "overrun" => settings.overrun = value.get().unwrap(),
@@ -1844,7 +1900,7 @@ impl ObjectImpl for CaptionsTranscriber {
 
     if matches!(
       pspec.name(),
-      "latency" | "chunk-duration" | "live-edge-offset"
+      "latency" | "mode" | "chunk-duration" | "live-edge-offset"
     ) {
       self.post_latency_changed();
     }
@@ -1870,10 +1926,14 @@ impl ObjectImpl for CaptionsTranscriber {
             .field("languages", info.languages.join(",").as_str())
             .field(
               "vad",
-              state
-                .gate
-                .as_ref()
-                .map_or("none", |gate| gate.detector_name()),
+              if info.chunked_vad {
+                "silero"
+              } else {
+                state
+                  .gate
+                  .as_ref()
+                  .map_or("none", |gate| gate.detector_name())
+              },
             )
             .build()
         })
@@ -1886,7 +1946,7 @@ impl ObjectImpl for CaptionsTranscriber {
       "model-path" => settings.model_path.to_value(),
       "mode" => settings.mode.to_value(),
       "latency" => settings.latency_ms.to_value(),
-      "chunk-duration" => settings.chunk_duration_ms.to_value(),
+      "chunk-duration" => settings.chunk_duration_ms().to_value(),
       "live-edge-offset" => settings.live_edge_offset_ms.to_value(),
       "queue-size" => settings.queue_size.to_value(),
       "overrun" => settings.overrun.to_value(),
@@ -1984,7 +2044,8 @@ impl ElementImpl for CaptionsTranscriber {
         if let Some(handle) = self.worker.lock().unwrap().as_ref() {
           handle.cancel.reset();
         }
-        let run_options = self.settings.lock().unwrap().run_options().map_err(|err| {
+        let settings = self.settings.lock().unwrap().clone();
+        let run_options = settings.run_options().map_err(|err| {
           self.post_error_message(gst::error_msg!(gst::CoreError::Failed, ["{err}"]));
           gst::StateChangeError
         })?;
@@ -2014,6 +2075,42 @@ impl ElementImpl for CaptionsTranscriber {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::text::ends_sentence;
+
+  #[test]
+  fn live_chunking_uses_word_timing_and_one_second_passes_by_default() {
+    gst::init().unwrap();
+    let element = glib::Object::new::<super::super::CaptionsTranscriber>();
+    assert_eq!(element.property::<Mode>("mode"), Mode::Auto);
+    assert_eq!(element.property::<u32>("chunk-duration"), 4_000);
+    element.set_property("latency", 100u32);
+    element.set_property_from_str("mode", "chunked-live");
+    assert_eq!(element.property::<u32>("chunk-duration"), 1_000);
+    assert_eq!(element.imp().our_latency(), ms(2_100));
+    let options = || element.imp().settings.lock().unwrap().run_options();
+    assert_eq!(
+      options().unwrap().timestamps,
+      transcribe_cpp::TimestampKind::Word
+    );
+    element.set_property_from_str("timestamps", "segment");
+    assert!(options().is_err());
+    element.set_property_from_str("mode", "chunked");
+    assert!(options().is_ok());
+    assert_eq!(element.imp().our_latency(), ms(5_100));
+    element.set_property_from_str("mode", "stream");
+    assert_eq!(element.imp().our_latency(), ms(100));
+  }
+
+  #[test]
+  fn explicit_chunk_duration_works_in_either_property_order() {
+    gst::init().unwrap();
+    let element = glib::Object::new::<super::super::CaptionsTranscriber>();
+    element.set_property("chunk-duration", 500u32);
+    element.set_property_from_str("mode", "chunked-live");
+    assert_eq!(element.imp().our_latency(), ms(2_000));
+    element.set_property("chunk-duration", 2_000u32);
+    assert_eq!(element.imp().our_latency(), ms(5_000));
+  }
 
   #[test]
   fn opening_the_vad_gate_covers_the_partial_silence_before_speech() {
@@ -2118,6 +2215,8 @@ mod tests {
   fn word(text: &str, start_ms: i64, end_ms: i64) -> super::super::commit::TimedWord {
     super::super::commit::TimedWord {
       text: text.to_owned(),
+      separator: None,
+      ends_span: false,
       t0_ms: start_ms,
       t1_ms: end_ms,
     }
@@ -2184,6 +2283,7 @@ mod tests {
           duration,
           text,
           ends_utterance,
+          ..
         } => Some((*pts, *duration, text.as_str(), *ends_utterance)),
         PlannedOutput::Gap { .. } => None,
       })
@@ -2197,6 +2297,17 @@ mod tests {
     }
     assert!(!words[0].3);
     assert!(words[2].3, "final-transcript follows sentence punctuation");
+  }
+
+  #[test]
+  fn canonical_cjk_stops_close_sentences_but_decimal_points_do_not() {
+    for (text, expected) in [("「はい。」", true), ("なぜ？", true), ("3.", false)] {
+      let mut row = word(text, 0, 100);
+      row.separator = Some(String::new());
+      let output = plan_timed_text(ms(0), ms(0), vec![row]);
+      assert!(matches!(output.as_slice(),
+        [PlannedOutput::Word { ends_utterance, .. }] if *ends_utterance == expected));
+    }
   }
 
   #[test]
@@ -2217,6 +2328,7 @@ mod tests {
           pts: ms(1_200),
           duration: ms(100),
           text: "one".into(),
+          separator: None,
           ends_utterance: false,
         },
         PlannedOutput::Gap {
@@ -2227,6 +2339,7 @@ mod tests {
           pts: ms(1_600),
           duration: ms(100),
           text: "two".into(),
+          separator: None,
           ends_utterance: false,
         },
       ]
@@ -2257,10 +2370,8 @@ mod tests {
   #[test]
   fn source_pad_advertises_official_timed_text_caps() {
     gst::init().unwrap();
-    let template = CaptionsTranscriber::pad_templates()
-      .iter()
-      .find(|template| template.name_template() == "src")
-      .unwrap();
+    let element = glib::Object::new::<super::super::CaptionsTranscriber>();
+    let template = element.pad_template("src").unwrap();
     assert!(
       template.caps().can_intersect(
         &gst::Caps::builder("text/x-raw")
@@ -2273,7 +2384,7 @@ mod tests {
   #[test]
   fn run_option_properties_are_mutable_in_ready() {
     gst::init().unwrap();
-    let props = CaptionsTranscriber::properties();
+    let element = glib::Object::new::<super::super::CaptionsTranscriber>();
     for name in [
       "task",
       "language",
@@ -2284,19 +2395,15 @@ mod tests {
       "keep-special-tags",
       "spec-k-drafts",
     ] {
-      let spec = props
-        .iter()
-        .find(|prop| prop.name() == name)
+      let spec = element
+        .find_property(name)
         .unwrap_or_else(|| panic!("missing property {name}"));
       assert!(
         spec.flags().contains(gst::PARAM_FLAG_MUTABLE_READY),
         "{name} should be mutable in READY"
       );
     }
-    let model_path = props
-      .iter()
-      .find(|prop| prop.name() == "model-path")
-      .unwrap();
+    let model_path = element.find_property("model-path").unwrap();
     assert!(!model_path.flags().contains(gst::PARAM_FLAG_MUTABLE_READY));
   }
 }

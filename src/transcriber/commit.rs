@@ -42,6 +42,10 @@ use crate::text::{has_spaceless, is_spaceless};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimedWord {
   pub text: String,
+  /// Separator from the decoded transcript, when its boundaries are known.
+  pub separator: Option<String>,
+  /// This row ends a complete VAD utterance.
+  pub ends_span: bool,
   pub t0_ms: i64,
   pub t1_ms: i64,
 }
@@ -110,6 +114,111 @@ fn aligned_rows(transcript: &Transcript) -> Vec<Unit<'_>> {
   units_from_tokens(&transcript.tokens)
 }
 
+/// Keep offline CJK rows at their original timestamps and project the decoded
+/// text, including punctuation and word boundaries, onto them.
+pub fn offline_words(transcript: &Transcript) -> Option<Vec<TimedWord>> {
+  let text = transcript.text.trim();
+  if !has_spaceless(text) {
+    return None;
+  }
+
+  canonical_words(text, aligned_rows(transcript))
+}
+
+/// Agreement needs individual word times, even for decoders that also return
+/// a coarser sentence row. Assemble subword tokens when words are absent.
+pub(super) fn agreement_words(transcript: &Transcript) -> Vec<TimedWord> {
+  let rows = if transcript.words.is_empty() {
+    units_from_tokens(&transcript.tokens)
+  } else {
+    aligned_rows(transcript)
+  };
+  if has_spaceless(&transcript.text)
+    && let Some(words) = canonical_words(transcript.text.trim(), rows.clone())
+  {
+    return words;
+  }
+  rows
+    .into_iter()
+    .filter(|row| !row.text.trim().is_empty())
+    .map(|row| TimedWord {
+      text: row.text.trim().to_owned(),
+      separator: None,
+      ends_span: false,
+      t0_ms: row.t0_ms,
+      t1_ms: row.t1_ms,
+    })
+    .collect()
+}
+
+fn canonical_words(text: &str, rows: Vec<Unit<'_>>) -> Option<Vec<TimedWord>> {
+  let rows: Vec<_> = rows
+    .into_iter()
+    .filter(|row| !row.text.trim().is_empty())
+    .collect();
+  if rows.is_empty() {
+    return None;
+  }
+
+  let (aligned, spans) = align_units(text, &rows);
+  if aligned != rows.len() {
+    return None;
+  }
+
+  // The aligner may omit punctuation. Split each gap after its closing
+  // punctuation and before any whitespace or opening punctuation. Every
+  // byte of the decoded text then belongs to a row or its separator.
+  let mut start = 0;
+  let mut words = Vec::with_capacity(rows.len());
+  for (index, row) in rows.iter().enumerate() {
+    let span = spans[index].as_ref()?;
+    let end = if let Some(next) = spans.get(index + 1).and_then(Option::as_ref) {
+      let gap = &text[span.end..next.start];
+      let trailing = &gap[..gap.find(char::is_whitespace).unwrap_or(gap.len())];
+      span.end + trailing.trim_end_matches(is_open_punctuation).len()
+    } else {
+      text.len()
+    };
+    let content = &text[start..end];
+    let word = content.trim_start();
+    words.push(TimedWord {
+      text: word.to_string(),
+      separator: Some(content[..content.len() - word.len()].to_string()),
+      ends_span: false,
+      t0_ms: row.t0_ms,
+      t1_ms: row.t1_ms,
+    });
+    start = end;
+  }
+
+  Some(words)
+}
+
+fn is_open_punctuation(character: char) -> bool {
+  matches!(
+    character,
+    '('
+      | '['
+      | '{'
+      | '‘'
+      | '“'
+      | '«'
+      | '‹'
+      | '（'
+      | '［'
+      | '｛'
+      | '「'
+      | '『'
+      | '〔'
+      | '【'
+      | '〖'
+      | '〘'
+      | '〚'
+      | '〈'
+      | '《'
+  )
+}
+
 /// Join sub-word tokens back into words.
 ///
 /// A token is a vocabulary piece, not a word — "Satya" arrives as `Sat` + `ya`
@@ -125,14 +234,33 @@ fn units_from_tokens(tokens: &[Token]) -> Vec<Unit<'_>> {
   let mut word_index = i32::MIN;
   let mut start_next = true;
 
-  for token in tokens {
-    if token.text.trim().is_empty() {
+  let mut tokens = tokens.iter().peekable();
+  while let Some(token) = tokens.next() {
+    // Some decoders return raw SentencePiece pieces alongside decoded text.
+    // Keep the full time span of a glyph encoded as fallback UTF-8 bytes.
+    let mut end_ms = token.t1_ms;
+    let text = if let Some(byte) = fallback_byte(&token.text) {
+      let mut bytes = vec![byte];
+      while let Some(next) = tokens.peek()
+        && let Some(byte) = fallback_byte(&next.text)
+      {
+        bytes.push(byte);
+        end_ms = end_ms.max(next.t1_ms);
+        tokens.next();
+      }
+      Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+    } else if token.text.contains('▁') {
+      Cow::Owned(token.text.replace('▁', " "))
+    } else {
+      Cow::Borrowed(token.text.as_str())
+    };
+    if text.trim().is_empty() {
       // Carries no text of its own, but does end the current word.
       start_next = true;
       continue;
     }
 
-    let spaceless_boundary = token.text.trim_start().starts_with(is_spaceless)
+    let spaceless_boundary = text.trim_start().starts_with(is_spaceless)
       || out
         .last()
         .is_some_and(|last| last.text.ends_with(is_spaceless));
@@ -141,18 +269,18 @@ fn units_from_tokens(tokens: &[Token]) -> Vec<Unit<'_>> {
       || if token.word_index >= 0 {
         token.word_index != word_index
       } else {
-        token.text.starts_with(char::is_whitespace)
+        text.starts_with(char::is_whitespace)
       };
 
     match out.last_mut() {
       Some(last) if !starts_word => {
-        last.text.to_mut().push_str(&token.text);
-        last.t1_ms = last.t1_ms.max(token.t1_ms);
+        last.text.to_mut().push_str(&text);
+        last.t1_ms = last.t1_ms.max(end_ms);
       }
       _ => out.push(Unit {
-        text: Cow::Borrowed(token.text.as_str()),
+        text,
         t0_ms: token.t0_ms,
-        t1_ms: token.t1_ms,
+        t1_ms: end_ms,
       }),
     }
 
@@ -161,6 +289,14 @@ fn units_from_tokens(tokens: &[Token]) -> Vec<Unit<'_>> {
   }
 
   out
+}
+
+fn fallback_byte(piece: &str) -> Option<u8> {
+  let hex = piece.strip_prefix("<0x")?.strip_suffix('>')?;
+  if hex.len() != 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    return None;
+  }
+  u8::from_str_radix(hex, 16).ok()
 }
 
 /// Break rows of spaceless text into one row per character.
@@ -451,6 +587,8 @@ impl CommitTracker {
       self.emitted_up_to_ms = self.emitted_up_to_ms.max(t1_ms);
       out.push(TimedWord {
         text,
+        separator: None,
+        ends_span: false,
         t0_ms: word.t0_ms.max(0),
         t1_ms,
       });
@@ -533,6 +671,8 @@ impl CommitTracker {
 
     vec![TimedWord {
       text: text.to_string(),
+      separator: None,
+      ends_span: false,
       t0_ms,
       t1_ms,
     }]
@@ -761,6 +901,40 @@ mod tests {
     assert_eq!(units.len(), 2);
     assert_eq!(units[0].text, " Satya");
     assert_eq!(units[1].text, " and");
+  }
+
+  #[test]
+  fn agreement_groups_raw_sentencepiece_tokens_at_their_original_times() {
+    let transcript = Transcript {
+      timestamp_kind: TimestampKind::Token,
+      text: "Привет мир! café noir".into(),
+      tokens: vec![
+        token("▁При", -1, 0, 40),
+        token("вет", -1, 40, 80),
+        token("▁мир", -1, 120, 160),
+        token("!", -1, 160, 200),
+        token("▁", -1, 200, 240),
+        token("caf", -1, 240, 280),
+        token("<0xC3>", -1, 280, 320),
+        token("<0xA9>", -1, 320, 360),
+        token("▁noir", -1, 360, 400),
+      ],
+      ..Default::default()
+    };
+    let words = agreement_words(&transcript);
+    let spans: Vec<_> = words
+      .iter()
+      .map(|w| (w.text.as_str(), w.t0_ms, w.t1_ms))
+      .collect();
+    assert_eq!(
+      spans,
+      [
+        ("Привет", 0, 80),
+        ("мир!", 120, 200),
+        ("café", 240, 360),
+        ("noir", 360, 400),
+      ]
+    );
   }
 
   #[test]
@@ -1368,5 +1542,64 @@ mod tests {
     let units = split_spaceless(vec![word(UTTERANCE, 0, 6_000)]);
     assert_eq!(joined(&units), UTTERANCE);
     assert_eq!(units.len(), UTTERANCE.chars().count());
+  }
+
+  #[test]
+  fn offline_cjk_rows_preserve_decoded_boundaries_and_original_times() {
+    let text = "しかし、25年后用「OpenAI API」和　中文。";
+    let inputs = [
+      "しかし",
+      "2",
+      "5",
+      "年",
+      "后",
+      "用",
+      "Open",
+      "AI",
+      "API",
+      "和",
+      "中文",
+    ];
+    let transcript = Transcript {
+      text: text.to_string(),
+      timestamp_kind: TimestampKind::Word,
+      words: inputs
+        .iter()
+        .enumerate()
+        .map(|(index, text)| transcribe_cpp::Word {
+          text: (*text).to_string(),
+          t0_ms: 100 + index as i64 * 200,
+          t1_ms: 250 + index as i64 * 200,
+          ..Default::default()
+        })
+        .collect(),
+      ..Default::default()
+    };
+    let words = offline_words(&transcript).unwrap();
+    assert_eq!(
+      texts(&words),
+      [
+        "しかし、",
+        "2",
+        "5",
+        "年",
+        "后",
+        "用",
+        "「Open",
+        "AI",
+        "API」",
+        "和",
+        "中文。"
+      ]
+    );
+    let reconstructed: String = words
+      .iter()
+      .flat_map(|word| [word.separator.as_deref().unwrap(), &word.text])
+      .collect();
+    assert_eq!(reconstructed, text);
+    assert_eq!(words.len(), transcript.words.len());
+    for (word, native) in words.iter().zip(&transcript.words) {
+      assert_eq!((word.t0_ms, word.t1_ms), (native.t0_ms, native.t1_ms));
+    }
   }
 }

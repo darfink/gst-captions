@@ -358,6 +358,20 @@ fn silero_gate_transcribes_and_reports_itself() {
   let info = info.expect("model-info is set once loaded");
   if info.get::<bool>("streaming").unwrap() {
     assert_eq!(info.get::<&str>("vad").unwrap(), "silero");
+    return;
+  }
+  // Existing auto configurations only use the gate for native streaming.
+  assert_eq!(info.get::<&str>("vad").unwrap(), "none");
+  let timing = info.get::<&str>("max-timestamp-kind").unwrap();
+  for mode in ["chunked", "chunked-live"] {
+    if mode == "chunked-live" && !matches!(timing, "word" | "token") {
+      continue;
+    }
+    let (texts, info, error) =
+      transcribe_with(&model, &wav, &format!("mode={mode} vad-model-path={vad}"));
+    assert!(error.is_none(), "pipeline error in {mode}: {error:?}");
+    assert!(!texts.is_empty(), "expected text in {mode}");
+    assert_eq!(info.unwrap().get::<&str>("vad").unwrap(), "silero");
   }
 }
 
@@ -368,7 +382,11 @@ fn a_transcription_model_is_not_a_vad_model() {
     eprintln!("skip: set GST_CAPTIONS_MODEL and GST_CAPTIONS_WAV");
     return;
   };
-  let (texts, _, error) = transcribe_with(&model, &wav, &format!("vad-model-path={model}"));
+  let (texts, _, error) = transcribe_with(
+    &model,
+    &wav,
+    &format!("mode=chunked vad-model-path={model}"),
+  );
   assert!(
     texts.is_empty(),
     "nothing should be transcribed without a usable gate"

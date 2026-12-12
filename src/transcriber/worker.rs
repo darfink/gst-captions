@@ -20,8 +20,10 @@ use gst::glib;
 use gst::prelude::*;
 use transcribe_cpp::{
   CancelToken, CommitPolicy, Error, Model, ModelOptions, RunOptions, Session, SessionOptions,
-  StreamOptions, Transcript, VadSession, VadSessionOptions,
+  StreamOptions, Transcript, VadOptions, VadSession, VadSessionOptions,
 };
+
+mod agreement;
 
 use super::Mode;
 use super::commit::{self, CommitTracker, TimedWord};
@@ -42,9 +44,9 @@ pub struct Config {
   pub chunk_ms: i64,
   /// Chunked mode: trailing audio whose words are withheld as unstable.
   pub live_edge_offset_ms: i64,
-  /// Silero VAD model for the head-of-stream gate. `None` keeps earshot, and
-  /// the element leaves it unset when the gate is disabled.
+  /// Silero model for the streaming input gate or offline speech segmentation.
   pub vad_model_path: Option<String>,
+  pub vad_threshold: f32,
 }
 
 /// A loaded Silero VAD session, handed to the element's gate.
@@ -70,6 +72,17 @@ pub struct ModelInfo {
   pub supports_translate: bool,
   /// Whether the element ended up streaming, after resolving [`Mode::Auto`].
   pub streaming: bool,
+  pub chunked_vad: bool,
+}
+
+impl ModelInfo {
+  pub fn window_limit_ms(&self) -> i64 {
+    if self.max_audio_ms > 0 {
+      self.max_audio_ms
+    } else {
+      DEFAULT_MAX_WINDOW_MS
+    }
+  }
 }
 
 pub enum Cmd {
@@ -240,7 +253,7 @@ fn run(
   let streaming = match config.mode {
     Mode::Auto => caps.supports_streaming,
     Mode::Stream => true,
-    Mode::Chunked => false,
+    Mode::Chunked | Mode::ChunkedLive => false,
   };
 
   if streaming && !caps.supports_streaming {
@@ -251,6 +264,25 @@ fn run(
     ));
   }
 
+  if config.mode == Mode::ChunkedLive
+    && !matches!(
+      caps.max_timestamp_kind,
+      transcribe_cpp::TimestampKind::Word | transcribe_cpp::TimestampKind::Token
+    )
+  {
+    return Err(format!(
+      "mode=chunked-live requires word or token timestamps. {} supports {:?}. Use mode=chunked",
+      model.arch(),
+      caps.max_timestamp_kind
+    ));
+  }
+
+  // A shared auto configuration can supply Silero for a streaming model.
+  // Keep the original offline fallback unless the caller chose a chunked mode.
+  let vad_path = config
+    .vad_model_path
+    .as_deref()
+    .filter(|_| streaming || config.mode != Mode::Auto);
   let info = ModelInfo {
     native_sample_rate: caps.native_sample_rate,
     arch: model.arch(),
@@ -267,29 +299,26 @@ fn run(
     },
     supports_streaming: caps.supports_streaming,
     supports_translate: caps.supports_translate,
+    chunked_vad: !streaming && vad_path.is_some(),
     streaming,
   };
   let rate = info.native_sample_rate.max(1) as i64;
   // Whisper and friends cap a single run (30s for whisper); 0 means the
   // family has no practical limit, but an unbounded window would still be a
   // memory leak on silence, so keep a ceiling either way.
-  let max_window_ms = if caps.max_audio_ms > 0 {
-    caps.max_audio_ms
-  } else {
-    DEFAULT_MAX_WINDOW_MS
-  };
+  let max_window_ms = info.window_limit_ms();
 
-  let vad = match config.vad_model_path.as_deref() {
-    Some(path) if streaming => Some(load_vad(path, info.native_sample_rate)?),
-    _ => None,
-  };
+  let mut vad = vad_path
+    .map(|path| load_vad(path, info.native_sample_rate))
+    .transpose()?;
+  let stream_gate = if streaming { vad.take() } else { None };
 
   post_progress(element, gst::ProgressType::Complete, "loaded model");
 
   if ev_tx
     .send(Ev::Ready {
       info: Box::new(info),
-      vad,
+      vad: stream_gate,
     })
     .is_err()
   {
@@ -310,7 +339,19 @@ fn run(
   if streaming {
     run_streaming(&mut session, &config, rate, native_commit, cmd_rx, ev_tx)
   } else {
-    run_chunked(&mut session, &config, rate, max_window_ms, cmd_rx, ev_tx)
+    let mut vad = vad.map(|mut silero| {
+      silero.session.set_cancel_token(&cancel);
+      silero.session
+    });
+    run_chunked(
+      &mut session,
+      &config,
+      rate,
+      max_window_ms,
+      vad.as_mut(),
+      cmd_rx,
+      ev_tx,
+    )
   }
 }
 
@@ -560,17 +601,9 @@ fn run_streaming(
 
 /// Sliding-window offline inference, for families without a streaming path.
 ///
-/// The window always begins exactly where the last emitted text ended. That
-/// matters more than it looks: re-transcribing audio we have already emitted
-/// text for invites the model to segment it differently the second time, and
-/// then a row straddling the boundary matches neither "already emitted" nor
-/// "starts after the watermark" and is silently lost. Cutting at the watermark
-/// removes the ambiguity — every row a run produces is new by construction.
-///
-/// A row extending past the live edge is withheld, the watermark does not
-/// advance, and the next run simply sees a longer window. That is
-/// self-correcting: the window grows until the model finishes the phrase, so
-/// it is capped to what the family will accept in one run.
+/// Without a VAD, trim to the last emitted row. With Silero, keep an open
+/// utterance until it ends or reaches the model's limit. Only a forced split
+/// needs overlapping audio to preserve words at the boundary.
 struct Window {
   samples: Vec<f32>,
   /// How far this window proves nothing more will be emitted, so the element
@@ -580,7 +613,11 @@ struct Window {
   start_ms: i64,
   /// End of the last row emitted; the low water mark for new text.
   emitted_up_to_ms: i64,
-  pending_ms: i64,
+  /// Last published word when a forced split retains acoustic context.
+  overlap_word: Option<TimedWord>,
+  /// Last published text, for script-aware joins between independent decodes.
+  last_text: String,
+  pending_samples: usize,
   rate: i64,
   /// Longest window the family accepts in one run.
   max_ms: i64,
@@ -596,7 +633,7 @@ impl Window {
   }
 
   fn push(&mut self, pcm: &[f32]) {
-    self.pending_ms += self.samples_to_ms(pcm.len());
+    self.pending_samples += pcm.len();
     self.samples.extend_from_slice(pcm);
   }
 
@@ -611,48 +648,86 @@ impl Window {
     live_edge_offset_ms: i64,
     drain: bool,
   ) -> Vec<TimedWord> {
-    let cutoff = if drain {
-      i64::MAX
-    } else {
-      self.end_ms() - live_edge_offset_ms
-    };
+    let end_ms = self.end_ms();
+    let (words, frontier) = self.harvest_span(
+      transcript,
+      self.start_ms,
+      end_ms,
+      (!drain).then_some(end_ms - live_edge_offset_ms),
+    );
+    if !drain {
+      // Without a VAD, an empty transcript is the only evidence of silence.
+      if words.is_empty() && transcript.text.trim().is_empty() {
+        self.emitted_up_to_ms = self.emitted_up_to_ms.max(frontier);
+      }
+      self.frontier_ms = self.frontier_ms.max(frontier);
+    }
+    words
+  }
 
-    let units = commit::units(transcript);
+  /// Translate a single ASR call's local timestamps back onto the stream.
+  /// A completed speech span can be fully committed, including unaligned text.
+  fn harvest_span(
+    &mut self,
+    transcript: &Transcript,
+    start_ms: i64,
+    end_ms: i64,
+    live_cutoff: Option<i64>,
+  ) -> (Vec<TimedWord>, i64) {
+    let cutoff = live_cutoff.unwrap_or(end_ms).min(end_ms);
 
+    let previous = self.overlap_word.take();
+    let units = commit::offline_words(transcript).unwrap_or_else(|| {
+      commit::units(transcript)
+        .into_iter()
+        .map(|unit| TimedWord {
+          text: unit.text.trim().to_owned(),
+          separator: None,
+          ends_span: false,
+          t0_ms: unit.t0_ms,
+          t1_ms: unit.t1_ms,
+        })
+        .collect()
+    });
     let text = transcript.text.trim();
 
     if units.is_empty() && text.is_empty() {
-      // The model found nothing at all in this window: silence. Advance
-      // past it rather than carrying it forward, or the window grows
-      // through the whole silent stretch and the next phrase comes back
-      // as one row stretching from where the silence began.
-      if !drain {
-        self.emitted_up_to_ms = self.emitted_up_to_ms.max(cutoff);
-        self.frontier_ms = self.frontier_ms.max(cutoff);
-      }
-      return Vec::new();
+      return (Vec::new(), cutoff);
     }
 
     if units.is_empty() {
       // Text but no alignment (timestamps=none). Only safe to emit on
       // drain, where there is nothing left to re-transcribe and therefore
       // nothing to duplicate.
-      if !drain {
-        return Vec::new();
+      if live_cutoff.is_some() {
+        return (Vec::new(), start_ms);
       }
-      let t0_ms = self.emitted_up_to_ms.max(self.start_ms);
-      let t1_ms = self.end_ms().max(t0_ms);
+      let t0_ms = self.emitted_up_to_ms.max(start_ms);
+      let t1_ms = end_ms.max(t0_ms);
       self.emitted_up_to_ms = t1_ms;
-      return vec![TimedWord {
-        text: text.to_string(),
-        t0_ms,
+      self.last_text = text.to_owned();
+      return (
+        vec![TimedWord {
+          text: text.to_string(),
+          separator: None,
+          ends_span: false,
+          t0_ms,
+          t1_ms,
+        }],
         t1_ms,
-      }];
+      );
     }
 
     let mut out = Vec::new();
     let mut withheld_from_ms: Option<i64> = None;
-    for unit in &units {
+    let prior_watermark = self.emitted_up_to_ms;
+    let matched = previous
+      .as_ref()
+      .and_then(|last| overlap_anchor(&units, start_ms, last));
+    for (index, mut unit) in units.into_iter().enumerate() {
+      if matched.is_some_and(|last| index <= last) {
+        continue;
+      }
       let text = unit.text.trim();
       if text.is_empty() {
         // Carries nothing to publish, so it can neither be emitted nor
@@ -662,8 +737,8 @@ impl Window {
         continue;
       }
 
-      let t0_ms = self.start_ms + unit.t0_ms;
-      let t1_ms = (self.start_ms + unit.t1_ms).max(t0_ms);
+      let t0_ms = (start_ms + unit.t0_ms).clamp(start_ms, end_ms);
+      let t1_ms = (start_ms + unit.t1_ms).clamp(t0_ms, end_ms);
 
       if t1_ms > cutoff {
         // Runs past the live edge, so it is retried against a longer
@@ -671,13 +746,39 @@ impl Window {
         withheld_from_ms = Some(withheld_from_ms.unwrap_or(i64::MAX).min(t0_ms));
         continue;
       }
-      if t0_ms < self.emitted_up_to_ms {
+      if previous.is_none() && t0_ms < self.emitted_up_to_ms {
+        continue;
+      }
+      // A repeated decode can move the same boundary a few frames. If the
+      // previous word changed spelling, assign ownership by the word centre.
+      if previous.is_some()
+        && (t1_ms <= prior_watermark
+          || (matched.is_none() && (t0_ms + t1_ms) / 2 < prior_watermark))
+      {
+        continue;
+      }
+      let t0_ms = t0_ms.max(self.emitted_up_to_ms);
+      if t1_ms < t0_ms {
         continue;
       }
 
+      // Row zero starts a new decode. Its model text has no separator
+      // describing how to join it to the preceding decode.
+      if index == 0 && !self.last_text.is_empty() {
+        let needs_space = crate::text::needs_space(&self.last_text, text);
+        if unit.separator.is_some() || !needs_space {
+          unit.separator = Some(if needs_space {
+            " ".into()
+          } else {
+            String::new()
+          });
+        }
+      }
       self.emitted_up_to_ms = t1_ms;
       out.push(TimedWord {
-        text: text.to_string(),
+        text: unit.text,
+        separator: unit.separator,
+        ends_span: false,
         t0_ms,
         t1_ms,
       });
@@ -686,15 +787,11 @@ impl Window {
     // Everything up to the live edge has now been considered. Only a row
     // still waiting for a longer window can be emitted below that, so the
     // timeline is closeable up to whichever comes first.
-    if !drain {
-      let limit = match withheld_from_ms {
-        Some(t0_ms) => cutoff.min(t0_ms),
-        None => cutoff,
-      };
-      self.frontier_ms = self.frontier_ms.max(limit);
+    if let Some(last) = out.last() {
+      self.last_text.clone_from(&last.text);
     }
-
-    out
+    let frontier = withheld_from_ms.map_or(cutoff, |start| cutoff.min(start));
+    (out, frontier)
   }
 
   /// Drop audio we have already emitted text for.
@@ -715,12 +812,25 @@ impl Window {
       drop_ms += forced;
     }
 
-    let drop = self.ms_to_samples(drop_ms).min(self.samples.len());
+    self.drop_before(self.start_ms + drop_ms);
+  }
+
+  fn drop_before(&mut self, time_ms: i64) {
+    let drop = self
+      .ms_to_samples(time_ms - self.start_ms)
+      .min(self.samples.len());
     if drop == 0 {
       return;
     }
     self.samples.drain(..drop);
     self.start_ms += self.samples_to_ms(drop);
+    if self
+      .overlap_word
+      .as_ref()
+      .is_some_and(|word| word.t1_ms <= self.start_ms)
+    {
+      self.overlap_word = None;
+    }
     // Nothing before the window start can ever be emitted now.
     self.emitted_up_to_ms = self.emitted_up_to_ms.max(self.start_ms);
   }
@@ -729,7 +839,10 @@ impl Window {
     self.samples.clear();
     self.start_ms = at_ms;
     self.emitted_up_to_ms = at_ms;
-    self.pending_ms = 0;
+    self.pending_samples = 0;
+    self.overlap_word = None;
+    self.last_text.clear();
+    self.frontier_ms = at_ms;
   }
 }
 
@@ -738,6 +851,7 @@ fn run_chunked(
   config: &Config,
   rate: i64,
   max_ms: i64,
+  mut vad: Option<&mut VadSession>,
   cmd_rx: &mpsc::Receiver<Cmd>,
   ev_tx: &mpsc::Sender<Ev>,
 ) -> Result<(), String> {
@@ -747,10 +861,14 @@ fn run_chunked(
     start_ms: 0,
     emitted_up_to_ms: 0,
     frontier_ms: 0,
-    pending_ms: 0,
+    overlap_word: None,
+    last_text: String::new(),
+    pending_samples: 0,
     rate,
     max_ms,
   };
+
+  let mut agreement = (config.mode == Mode::ChunkedLive).then(agreement::Agreement::default);
 
   loop {
     let Ok(cmd) = cmd_rx.recv() else {
@@ -760,20 +878,31 @@ fn run_chunked(
     match cmd {
       Cmd::Configure(opts) => {
         run_options = *opts;
+        if let Some(state) = agreement.as_mut() {
+          state.reset();
+        }
       }
       Cmd::Feed(pcm) => {
         window.push(&pcm);
-        if window.pending_ms < config.chunk_ms {
+        if window.samples_to_ms(window.pending_samples) < config.chunk_ms {
           continue;
         }
 
         // The chunk of new audio is the real-time budget for this run;
         // re-transcribing the context is overhead we chose to pay.
-        let consumed_ms = window.pending_ms as u64;
-        window.pending_ms = 0;
+        let consumed_ms = window.samples_to_ms(window.pending_samples) as u64;
+        window.pending_samples = 0;
         let started = std::time::Instant::now();
 
-        let words = match infer(session, config, &run_options, &mut window, false) {
+        let words = match infer(
+          session,
+          config,
+          &run_options,
+          &mut window,
+          false,
+          vad.as_deref_mut(),
+          agreement.as_mut(),
+        ) {
           Ok(words) => words,
           Err(Some(err)) => return Err(err),
           Err(None) => continue,
@@ -792,7 +921,9 @@ fn run_chunked(
         {
           return Ok(());
         }
-        window.trim();
+        if vad.is_none() && agreement.is_none() {
+          window.trim();
+        }
 
         // `harvest` advances the watermark past a window even when it
         // yielded nothing, so this closes the timeline over silence the
@@ -807,7 +938,15 @@ fn run_chunked(
         }
       }
       Cmd::Finalize => {
-        let words = match infer(session, config, &run_options, &mut window, true) {
+        let words = match infer(
+          session,
+          config,
+          &run_options,
+          &mut window,
+          true,
+          vad.as_deref_mut(),
+          agreement.as_mut(),
+        ) {
           Ok(words) => words,
           Err(Some(err)) => return Err(err),
           Err(None) => Vec::new(),
@@ -817,12 +956,18 @@ fn run_chunked(
           return Ok(());
         }
         window.clear(drained_ms);
+        if let Some(state) = agreement.as_mut() {
+          state.reset();
+        }
         if ev_tx.send(Ev::Drained).is_err() {
           return Ok(());
         }
       }
       Cmd::Restart => {
         window.clear(0);
+        if let Some(state) = agreement.as_mut() {
+          state.reset();
+        }
         if ev_tx.send(Ev::Restarted).is_err() {
           return Ok(());
         }
@@ -839,16 +984,24 @@ fn infer(
   run_options: &RunOptions,
   window: &mut Window,
   drain: bool,
+  vad: Option<&mut VadSession>,
+  agreement: Option<&mut agreement::Agreement>,
 ) -> Result<Vec<TimedWord>, Option<String>> {
   if window.samples.is_empty() {
     return Ok(Vec::new());
   }
 
-  let transcript = match session.run(&window.samples, run_options) {
-    Ok(transcript) => transcript,
-    Err(Error::Aborted { .. }) => return Err(None),
-    Err(err) => return Err(Some(format!("inference failed: {err}"))),
-  };
+  if let Some(state) = agreement {
+    return state.infer(session, config, run_options, window, drain, vad);
+  }
+
+  if let Some(vad) = vad {
+    return infer_speech(session, config, run_options, window, drain, vad);
+  }
+
+  let transcript = session
+    .run(&window.samples, run_options)
+    .map_err(inference_error)?;
 
   // Which granularity the family actually produced decides whether we can
   // emit per-word buffers at all, so it is worth seeing in the log.
@@ -864,19 +1017,179 @@ fn infer(
   Ok(window.harvest(&transcript, config.live_edge_offset_ms, drain))
 }
 
+const VAD_SILENCE_MS: i32 = 800;
+const VAD_PADDING_MS: i32 = 200;
+const VAD_TAIL_MS: i64 = (VAD_SILENCE_MS + VAD_PADDING_MS) as i64;
+
+fn speech_spans(
+  vad: &mut VadSession,
+  samples: &[f32],
+  threshold: f32,
+) -> Result<Vec<(usize, usize)>, Option<String>> {
+  // Keep ordinary pauses inside a phrase to preserve decoder context.
+  let options = VadOptions {
+    threshold: f64::from(threshold),
+    min_speech_ms: 48,
+    min_silence_ms: VAD_SILENCE_MS,
+    speech_pad_ms: VAD_PADDING_MS,
+    ..VadOptions::default()
+  };
+  let speech = vad.run(samples, &options).map_err(inference_error)?;
+  let mut spans = Vec::with_capacity(speech.segments.len());
+  for span in speech.segments {
+    let start = usize::try_from(span.start_sample).unwrap_or(usize::MAX);
+    let end = usize::try_from(span.end_sample).unwrap_or(usize::MAX);
+    if start >= end || end > samples.len() {
+      return Err(Some(format!("invalid VAD speech span {start}..{end}")));
+    }
+    spans.push((start, end));
+  }
+  Ok(spans)
+}
+
+fn infer_speech(
+  session: &mut Session,
+  config: &Config,
+  run_options: &RunOptions,
+  window: &mut Window,
+  drain: bool,
+  vad: &mut VadSession,
+) -> Result<Vec<TimedWord>, Option<String>> {
+  // Silero closes an unfinished span at the last input sample. Keep that
+  // span intact until a real pause, EOS, or the model's input limit.
+  // A short unfinished onset can be below the VAD minimum. Keep the
+  // detector's closing silence and padding so it can recover that onset.
+  let vad_tail_ms = config.live_edge_offset_ms.max(VAD_TAIL_MS);
+  let quiet_tail = (window.end_ms() - vad_tail_ms).max(window.start_ms);
+  let mut retain = quiet_tail;
+  let mut settled = retain;
+  let mut words = Vec::new();
+  let limit = window.ms_to_samples(window.max_ms).max(1);
+  let context_ms = config
+    .live_edge_offset_ms
+    .clamp(250, 1_000)
+    .min(window.max_ms / 4);
+  for (mut start, end) in speech_spans(vad, &window.samples, config.vad_threshold)? {
+    let open = !drain && end == window.samples.len();
+    while start < end {
+      let start_ms = window.start_ms + window.samples_to_ms(start);
+      let run_end = start.saturating_add(limit).min(end);
+      let end_ms = window.start_ms + window.samples_to_ms(run_end);
+      if run_end == end && open && end - start < limit {
+        retain = start_ms;
+        settled = start_ms.max(window.emitted_up_to_ms);
+        break;
+      }
+      let transcript = session
+        .run(&window.samples[start..run_end], run_options)
+        .map_err(inference_error)?;
+      let split = run_end < end || open;
+      let cutoff = end_ms - context_ms;
+      let overlap = split && can_overlap(&transcript, cutoff - start_ms, end_ms - start_ms);
+      let (mut output, frontier) =
+        window.harvest_span(&transcript, start_ms, end_ms, overlap.then_some(cutoff));
+      // For timed text the decoder can revisit the boundary. With coarse
+      // or untimed text there is no reliable way to deduplicate a span.
+      let next = if overlap {
+        window.overlap_word = output.last().cloned();
+        (frontier - context_ms).max(start_ms + window.max_ms / 2)
+      } else {
+        end_ms
+      };
+      if !split && let Some(last) = output.last_mut() {
+        last.ends_span = true;
+      }
+      words.extend(output);
+      if run_end == end && !open {
+        retain = quiet_tail.max(end_ms);
+        settled = retain;
+        break;
+      }
+      start = window
+        .ms_to_samples(next - window.start_ms)
+        .max(start + 1)
+        .min(run_end);
+      retain = window.start_ms + window.samples_to_ms(start);
+      settled = window.emitted_up_to_ms.max(retain);
+    }
+  }
+  window.frontier_ms = window.frontier_ms.max(settled);
+  window.emitted_up_to_ms = window.emitted_up_to_ms.max(settled);
+  if !drain {
+    window.drop_before(retain);
+  }
+  Ok(words)
+}
+
+/// Segment-only and untimed decoders consume each forced block once. A word
+/// row covering most of the window likewise cannot be retried with both ends
+/// intact inside the model limit.
+fn can_overlap(transcript: &Transcript, cutoff_ms: i64, window_ms: i64) -> bool {
+  if transcript.timestamp_kind == transcribe_cpp::TimestampKind::None {
+    return false;
+  }
+  if !transcript.words.is_empty() {
+    return !transcript
+      .words
+      .iter()
+      .any(|row| row.t0_ms <= window_ms / 2 && row.t1_ms > cutoff_ms);
+  }
+  transcript.segments.is_empty()
+    && !transcript.tokens.is_empty()
+    && !transcript
+      .tokens
+      .iter()
+      .any(|row| row.t0_ms <= window_ms / 2 && row.t1_ms > cutoff_ms)
+}
+
+/// Find the last committed word in the next decode of the same audio. Time
+/// proximity distinguishes two neighbouring occurrences of a repeated word.
+fn overlap_anchor(words: &[TimedWord], start_ms: i64, last: &TimedWord) -> Option<usize> {
+  let expected = word_key(&last.text);
+  if expected.is_empty() {
+    return None;
+  }
+  words
+    .iter()
+    .enumerate()
+    .filter_map(|(index, word)| {
+      let end_delta = (start_ms + word.t1_ms - last.t1_ms).abs();
+      let start_delta = (start_ms + word.t0_ms - last.t0_ms).abs();
+      (end_delta <= 250 && start_delta <= 250 && word_key(&word.text) == expected)
+        .then_some((start_delta + end_delta, index))
+    })
+    .min()
+    .map(|(_, index)| index)
+}
+
+fn word_key(text: &str) -> String {
+  text
+    .trim_matches(|c: char| !c.is_alphanumeric())
+    .to_lowercase()
+}
+
+fn inference_error(error: Error) -> Option<String> {
+  match error {
+    Error::Aborted { .. } => None,
+    err => Some(format!("inference failed: {err}")),
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
   use transcribe_cpp::{TimestampKind, Timings, Word};
 
-  fn window(start_ms: i64, len_ms: i64) -> Window {
+  pub(super) fn window(start_ms: i64, len_ms: i64) -> Window {
     let rate = 16_000;
     Window {
       samples: vec![0.0; (len_ms * rate / 1000) as usize],
       start_ms,
       emitted_up_to_ms: start_ms,
       frontier_ms: start_ms,
-      pending_ms: 0,
+      overlap_word: None,
+      last_text: String::new(),
+      pending_samples: 0,
       rate,
       max_ms: DEFAULT_MAX_WINDOW_MS,
     }
@@ -909,7 +1222,7 @@ mod tests {
       .extend(std::iter::repeat_n(0.0, (ms * w.rate / 1000) as usize));
   }
 
-  fn transcript(words: &[(&str, i64, i64)]) -> Transcript {
+  pub(super) fn transcript(words: &[(&str, i64, i64)]) -> Transcript {
     Transcript {
       text: words
         .iter()
@@ -1026,6 +1339,112 @@ mod tests {
     w.trim();
     assert_eq!(w.start_ms, 3_000);
     assert_eq!(w.samples_to_ms(w.samples.len()), 1_000);
+  }
+
+  #[test]
+  fn offline_speech_spans_keep_their_source_time_and_retry_an_empty_onset() {
+    let mut w = window(6_000, 4_000);
+    let (words, _) = w.harvest_span(&transcript(&[("first", 120, 640)]), 7_000, 7_800, None);
+    assert_eq!((words[0].t0_ms, words[0].t1_ms), (7_120, 7_640));
+
+    let (words, _) = w.harvest_span(&transcript(&[]), 8_900, 10_000, Some(9_000));
+    assert!(words.is_empty());
+    assert_eq!(w.emitted_up_to_ms, 7_640);
+    assert_eq!(w.frontier_ms, 6_000);
+
+    let (words, _) = w.harvest_span(&transcript(&[("next", 40, 390)]), 8_900, 10_000, None);
+    assert_eq!((words[0].t0_ms, words[0].t1_ms), (8_940, 9_290));
+  }
+
+  #[test]
+  fn forced_overlap_keeps_distinct_repeated_words_with_jitter() {
+    let mut w = window(0, 5_000);
+    let original = transcript(&[
+      ("go", 900, 1_100),
+      ("go,", 1_150, 1_330),
+      ("go", 1_390, 1_610),
+    ]);
+    let (words, _) = w.harvest_span(&original, 0, 2_000, Some(1_360));
+    assert_eq!(words.len(), 2);
+    w.overlap_word = words.last().cloned();
+    // Decode the overlap from a different origin, with slightly shifted
+    // endpoints, revised punctuation, and another instance of the same word.
+    let retry = transcript(&[
+      ("Go", 50, 210),
+      ("go", 220, 445),
+      ("go!", 430, 670),
+      ("now", 720, 990),
+    ]);
+    let (words, _) = w.harvest_span(&retry, 900, 2_000, None);
+    assert_eq!(
+      words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(),
+      ["go!", "now"]
+    );
+    assert_eq!(words[0].t0_ms, 1_330);
+  }
+
+  #[test]
+  fn revised_boundary_word_uses_time_when_spelling_changes() {
+    let mut w = window(0, 3_000);
+    let (words, _) = w.harvest_span(&transcript(&[("grey", 700, 1_050)]), 0, 1_500, Some(1_200));
+    w.overlap_word = words.last().cloned();
+    let retry = transcript(&[("gray", 140, 370), ("lock", 350, 540)]);
+    let (words, _) = w.harvest_span(&retry, 700, 1_500, None);
+    assert_eq!(
+      words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(),
+      ["lock"]
+    );
+    assert_eq!((words[0].t0_ms, words[0].t1_ms), (1_050, 1_240));
+  }
+
+  #[test]
+  fn forced_split_consumes_an_unusually_long_row_once() {
+    assert!(!can_overlap(
+      &transcript(&[("single", 40, 4_980)]),
+      4_000,
+      5_000
+    ));
+    assert!(can_overlap(
+      &transcript(&[("short", 3_900, 4_100)]),
+      4_000,
+      5_000
+    ));
+  }
+
+  #[test]
+  fn separate_cjk_decodes_join_spaced_words_and_keep_cjk_boundaries() {
+    let mut w = window(0, 3_000);
+    let decode = |rows: &[(&str, i64, i64)], text: &str| Transcript {
+      text: text.into(),
+      ..transcript(rows)
+    };
+    w.harvest_span(
+      &decode(&[("中", 10, 100), ("API", 100, 200)], "中API"),
+      0,
+      800,
+      None,
+    );
+    let (words, _) = w.harvest_span(
+      &decode(&[("OpenAI", 10, 110), ("也", 110, 200)], "OpenAI也"),
+      800,
+      1_600,
+      None,
+    );
+    assert_eq!(words[0].separator.as_deref(), Some(" "));
+    let (words, _) = w.harvest_span(&transcript(&[("works", 10, 100)]), 1_600, 2_500, None);
+    assert_eq!(words[0].separator.as_deref(), Some(""));
+  }
+
+  #[test]
+  fn small_feeds_count_toward_the_chunk_and_restart_clears_the_frontier() {
+    let mut w = window(7_000, 0);
+    for _ in 0..16 {
+      w.push(&[0.0]);
+    }
+    assert_eq!(w.samples_to_ms(w.pending_samples), 1);
+    w.clear(0);
+    assert_eq!(w.frontier_ms, 0);
+    assert_eq!(w.pending_samples, 0);
   }
 
   #[test]

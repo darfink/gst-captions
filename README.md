@@ -55,7 +55,7 @@ gst-launch-1.0 -e \
 > [!IMPORTANT]
 > When writing FLV to a file, set `streamable=true` on `flvmux` (RTMP and other non-seekable sinks stream automatically). File-mode `flvmux` strips buffer timestamps, leaving `captionsflvmux` with no timeline to attach cues to—it logs a warning once and outputs zero caption tags.
 
-Replace `filesrc` with any live audio source to caption live; `captionstranscriber` switches to its live path automatically when upstream answers the GStreamer latency query as live.
+For live audio, replace `filesrc` with a live source. If the model supports native streaming, the default `mode=auto` uses it. For live captions with an offline model, see [Choose a transcription mode](#choose-a-transcription-mode).
 
 ### Mixing with stock GStreamer elements
 
@@ -157,32 +157,56 @@ docker run --rm gst-captions
 Speech-to-text across every model family supported by `transcribe.cpp` (Parakeet, Canary, Whisper, Moonshine, Voxtral, Qwen3-ASR, Nemotron, and more).
 Its sink pad accepts mono `F32LE` audio at the loaded model's native sample rate and its src pad outputs `text/x-raw,format=utf8`. Place `audioconvert ! audioresample` upstream so GStreamer negotiates the sample rate automatically.
 
-`model-path` is the only required property; every other setting defaults sensibly for the loaded model family.
+#### Choose a transcription mode
+
+Start with `model-path` alone. The default `mode=auto` uses native streaming if the model supports it. Otherwise, it uses `chunked`.
+
+| Use case | Mode | When captions appear |
+| --- | --- | --- |
+| Native streaming model, such as Nemotron | `auto` | As the model commits words |
+| Recording or a model with only segment times, such as Whisper | `chunked` | After each window, or at speech boundaries with Silero |
+| Live audio with an offline model that supplies word or token times | `chunked-live` | As two consecutive passes agree on words and their timing |
+
+To require native streaming, set `mode=stream`. If the model lacks that capability, the element reports an error. Set the mode and chunk timing before the element leaves NULL.
+
+For example, these commands use the same live settings with two offline models. The optional Silero model skips silence and helps the transcriber finish an utterance at a pause.
+
+```sh
+cargo run --release --example transcribe -- cohere-transcribe-2.0-nano-Q8_0.gguf udp://5004 \
+  mode=chunked-live vad-model-path=silero-vad-v6.2-F32.gguf
+
+cargo run --release --example transcribe -- parakeet-tdt_ctc-110m-Q8_0.gguf udp://5004 \
+  mode=chunked-live vad-model-path=silero-vad-v6.2-F32.gguf
+```
+
+By default, `chunked-live` adds one second of audio per pass and requests word timestamps. It groups timed tokens into words when the model supplies tokens instead. Shorter passes can reduce delay but use more CPU because each pass decodes some audio again. To change the interval, set `chunk-duration`.
 
 #### Core properties
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
 | `model-path` | string | (required) | Path to a GGUF (or legacy ggml) model supported by `transcribe.cpp` |
-| `mode` | enum | `auto` | `auto` uses native streaming when the model supports it, otherwise `chunked`; or force `stream` / `chunked` |
+| `mode` | enum | `auto` | `auto`, `stream`, `chunked`, or `chunked-live` (see [mode selection](#choose-a-transcription-mode)) |
 | `backend` | enum | `auto` | Compute backend: `auto`, `cpu`, `cpu-accel`, `metal`, `vulkan`, `cuda` (`cpu` is deterministic) |
 | `n-threads` | int | `0` | CPU thread count for CPU ops (`0` uses the library default) |
 | `gpu-device` | int | `0` | GPU device index (`0` auto-selects, preferring discrete GPUs) |
-| `model-info` | structure (read-only) | — | Model metadata reported after loading (resolved `mode`, `vad`, `max-timestamp-kind`, etc.) |
+| `model-info` | structure (read-only) | — | Model metadata after loading, including `streaming`, `vad` and `max-timestamp-kind` |
 
 #### Timing and voice activity detection
 
-The first three properties sum into the latency reported downstream:
+Native streaming reports the configured `latency`. The `chunked` mode adds `chunk-duration` and `live-edge-offset`. With Silero, it uses the larger of the offset and the model window limit.
+
+The `chunked-live` mode estimates latency as `latency + 2 × chunk-duration`. Revisions can delay a word beyond this estimate. If the model omits timestamps at a pause or the window limit, the element can emit the remaining text as one cue.
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
 | `latency` | uint (ms) | `1000` | Declared processing budget; live pipelines warn when inference runs slower than real time |
-| `chunk-duration` | uint (ms) | `4000` | `mode=chunked`: audio accumulated between inference runs |
-| `live-edge-offset` | uint (ms) | `1000` | `mode=chunked`: trailing audio withheld as unstable (must be less than `chunk-duration`) |
+| `chunk-duration` | uint (ms) | `4000` or `1000` | New audio per pass. Defaults to 4000 ms in `chunked` and 1000 ms in `chunked-live`. |
+| `live-edge-offset` | uint (ms) | `1000` | `chunked` only. Hold back the last part of each window. Must be less than `chunk-duration`. |
 | `discont-threshold` | uint (ms) | `500` | Timeline jump above this finalizes the current stream and starts fresh |
-| `vad` | boolean | `true` | `mode=stream`: discard audio until speech starts so the model never opens on silence |
+| `vad` | boolean | `true` | `mode=stream`: discard audio until speech starts. In chunked mode, transcribe detected speech when a Silero model is set |
 | `vad-threshold` | float | `0.6` | Speech score threshold from `0.0` to `1.0` (higher is stricter) |
-| `vad-model-path` | string | (none) | Optional Silero VAD GGUF ([`silero-vad-v6.2`](https://huggingface.co/handy-computer/silero-vad-v6.2-gguf)); unset uses built-in `earshot` |
+| `vad-model-path` | string | (none) | Optional Silero VAD GGUF ([`silero-vad-v6.2`](https://huggingface.co/handy-computer/silero-vad-v6.2-gguf)); unset uses `earshot` for streaming and the full audio window for chunked mode |
 | `warmup-pad` | uint (ms) | `80` | `mode=stream`: priming silence fed before first speech (`0` disables) |
 
 #### Text, language, and decoding
@@ -209,17 +233,24 @@ Recognized `family-options` structure names are `whisper`, `parakeet-stream`, `p
 
 #### How streaming, chunked mode, and VAD work
 
-- **Modes:** `mode=stream` uses the model's native streaming API (latency equals the family's commit lag); `mode=chunked` runs sliding-window inference over any model family, starting each window exactly where the last committed text ended and withholding trailing words past `live-edge-offset` until the next pass.
+- **Speech boundaries.** With Silero, `chunked` waits for a pause, end of stream or the model window limit. During speech, `chunked-live` also commits words that two passes agree on. At the window limit, both modes can use overlapping audio to reconcile word timestamps across the cut. Without Silero, some models produce words during silence.
 - **Output guarantees:** Every pushed buffer is valid UTF-8 with PTS and non-zero duration, strictly monotonic and non-overlapping. Volatile text never reaches the pad—only committed text is pushed, so subtitle muxers stay append-only. Timeline holes become downstream `GAP` events, and new segments, discontinuities, flushes, or EOS finalize the stream cleanly.
-- **Granularity:** `timestamps` is a request, not a guarantee (check `model-info`'s `max-timestamp-kind`). In practice, Whisper produces sentence segments, Nemotron emits one buffer per word, and Moonshine emits one span per commit. Chinese and Japanese have no spaces to find words by, so their text is emitted one character per buffer (Latin words inside stay whole), timed from the model's tokens or shared out evenly across a longer row. When burning word-level captions directly into video without `captionsrollup`, add `textaccumulate extend-duration=true` so cues do not strobe between words.
+- **Granularity:** `timestamps` is a request, not a guarantee (check `model-info`'s `max-timestamp-kind`). In practice, Whisper produces sentence segments, Nemotron emits one buffer per word, and Moonshine emits one span per commit. Streaming Chinese and Japanese emit one character per buffer while keeping Latin words together. Aligned offline CJK captions preserve the decoded spelling, punctuation and separators at the model’s native row times. When burning word-level captions directly into video without `captionsrollup`, add `textaccumulate extend-duration=true` so cues do not strobe between words.
 - **Partials:** Volatile hypotheses are emitted on the `partial-transcript` GObject signal (only for families with a volatile suffix; callbacks run on the streaming thread and must not block). To watch commits and live partials from the terminal, run the bundled example:
 
   ```sh
   cargo run --release --example transcribe -- model.gguf speech.wav
-  cargo run --release --example transcribe -- model.gguf udp://5004 mode=chunked
+  cargo run --release --example transcribe -- model.gguf udp://5004 mode=stream
   ```
 
 - **VAD gate:** Several streaming checkpoints degrade if opened on silence, so `mode=stream` drops leading audio until speech begins and feeds `warmup-pad` milliseconds of silence first (set `vad=false` to disable). The built-in `earshot` detector needs no model file, while `vad-model-path` loads Silero VAD on one thread (<1% of a core). Both handle silence and room noise well, but Silero rejects intro music that triggers `earshot`—improving opening word recall on streams with long musical intros. A bad VAD file or sample-rate mismatch fails startup; a mid-stream Silero error opens the gate rather than muting captions.
+- **Offline speech detection:** For offline models, select `mode=chunked` or `mode=chunked-live` explicitly to use `vad-model-path`. With `mode=auto`, only native streaming uses Silero. Existing pipelines that set both `mode=chunked` and `vad-model-path` now load Silero and wait for speech boundaries. Set `vad=false` to process the full windows.
+
+  ```sh
+  cargo run --release --example transcribe -- cohere-transcribe-2.0-nano-Q8_0.gguf speech.wav \
+    mode=chunked vad-model-path=silero-vad-v6.2-F32.gguf
+  ```
+- **Word boundaries.** For aligned Chinese and Japanese text, chunked modes attach `CaptionsWordBoundaryMeta` to each text buffer. Its `separator` string contains the text to prepend to that buffer, including an empty string for adjacent characters.
 - **Events:** Emits `rstranscribe/final-transcript` downstream at utterance boundaries and finalization. Does not emit `rstranscribe/speaker-change` (no diarization) or bus messages. Note that only a genuinely live upstream source answers the latency query as live (a bare `clocksync` does not).
 
 ---

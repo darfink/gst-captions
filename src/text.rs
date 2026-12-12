@@ -107,13 +107,24 @@ pub fn is_line_start_prohibited(c: char) -> bool {
 /// available - an abbreviation is indistinguishable from a sentence end, which
 /// is why this only marks a boundary rather than deciding anything.
 pub fn ends_sentence(text: &str) -> bool {
+  sentence_terminator(text).is_some()
+}
+
+pub(crate) fn sentence_terminator(text: &str) -> Option<char> {
   text
     .trim_end()
     .trim_end_matches([
       '"', '\'', ')', ']', '}', '\u{201d}', '\u{2019}', '\u{00bb}', '」', '』', '）', '】', '〕',
       '〉', '》', '〙', '〛', '｣',
     ])
-    .ends_with(['.', '!', '?', '\u{2026}', '。', '！', '？', '｡', '．'])
+    .chars()
+    .next_back()
+    .filter(|c| {
+      matches!(
+        c,
+        '.' | '!' | '?' | '\u{2026}' | '。' | '！' | '？' | '｡' | '．'
+      )
+    })
 }
 
 #[cfg(test)]
