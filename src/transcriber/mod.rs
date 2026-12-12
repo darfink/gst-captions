@@ -27,6 +27,12 @@ pub enum Mode {
   /// Sliding-window offline inference, for families without streaming support.
   #[enum_value(name = "Chunked: sliding-window offline inference", nick = "chunked")]
   Chunked = 2,
+  /// Re-decode overlapping audio and publish words once two passes agree.
+  #[enum_value(
+    name = "Live captions from an offline model with word or token timestamps",
+    nick = "chunked-live"
+  )]
+  ChunkedLive = 3,
 }
 
 /// What to do when inference cannot keep up with a live source.
@@ -165,7 +171,12 @@ glib::wrapper! {
     pub struct CaptionsTranscriber(ObjectSubclass<imp::CaptionsTranscriber>) @extends gst::Element, gst::Object;
 }
 
+const WORD_BOUNDARY_META: &str = "CaptionsWordBoundaryMeta";
+
 pub fn register(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
+  if !gst::meta::CustomMeta::is_registered(WORD_BOUNDARY_META) {
+    gst::meta::CustomMeta::register(WORD_BOUNDARY_META, &[]);
+  }
   #[cfg(feature = "doc")]
   {
     for ty in [
